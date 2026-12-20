@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import asyncio
+import functools
+import html
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.parse
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -28,7 +35,7 @@ except ImportError:
     )
 
 try:
-    from bs4 import BeautifulSoup, NavigableString, Tag
+    from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 except ImportError:
     sys.exit("BeautifulSoup not found.\nInstall with:  pip install beautifulsoup4 lxml")
 
@@ -42,10 +49,16 @@ except ImportError:
 # Configuration
 # ===========================================================================
 
-DEFAULT_YEAR = 2026
+DEFAULT_YEAR = 2027
 
 # Cover image: place cover.jpg (or .jpeg / .png) next to this script.
 # The generator will use it automatically if found.
+#
+# Optional seasonal covers: cover_advent.jpg, cover_christmas.jpg,
+# cover_epiphany.jpg, cover_lent.jpg, cover_holy-week.jpg, cover_easter.jpg,
+# cover_pentecost.jpg (.jpeg / .png also accepted).  A book whose days all
+# fall in one season (a single day, a season, ...) uses that season's cover
+# when it exists; every other book uses cover.jpg.
 _SCRIPT_DIR = Path(__file__).resolve().parent
 COVER_CANDIDATES = [
     _SCRIPT_DIR / "cover.jpg",
@@ -59,6 +72,48 @@ OFFICES: List[Tuple[str, str]] = [
     ("evening-prayer", "Evening Prayer"),
     ("compline",       "Compline"),
 ]
+
+# Accepted spellings for --offices (comma-separated list).
+_OFFICE_ALIASES: Dict[str, str] = {
+    "morning": "morning-prayer", "morning-prayer": "morning-prayer",
+    "mp": "morning-prayer",
+    "noonday": "noonday-prayer", "noon": "noonday-prayer",
+    "noonday-prayer": "noonday-prayer",
+    "evening": "evening-prayer", "evening-prayer": "evening-prayer",
+    "ep": "evening-prayer",
+    "compline": "compline",
+}
+
+# Short names used in output filenames when only some offices are built.
+_OFFICE_SHORT: Dict[str, str] = {
+    "morning-prayer": "morning", "noonday-prayer": "noonday",
+    "evening-prayer": "evening", "compline": "compline",
+}
+
+
+def _parse_offices(value: str) -> List[Tuple[str, str]]:
+    """Parse '--offices' (e.g. 'morning,evening' or 'all') into OFFICES order."""
+    v = value.strip().lower()
+    if v in ("", "all", "full"):
+        return list(OFFICES)
+    chosen = set()
+    for part in re.split(r"[,\s&+]+", v):
+        if not part or part == "prayer":
+            continue
+        if part not in _OFFICE_ALIASES:
+            raise argparse.ArgumentTypeError(
+                f"Unknown office {part!r}. Use any of: morning, noonday, "
+                "evening, compline (comma-separated), or 'all'."
+            )
+        chosen.add(_OFFICE_ALIASES[part])
+    return [o for o in OFFICES if o[0] in chosen]
+
+
+def _offices_suffix(offices: List[Tuple[str, str]]) -> str:
+    """'' for the full set of offices, else e.g. '_morning_evening'."""
+    if [o[0] for o in offices] == [o[0] for o in OFFICES]:
+        return ""
+    return "_" + "_".join(_OFFICE_SHORT[slug] for slug, _ in offices)
 
 # URL structure: /pray/{lang}/{rite}/{calendar}/{year}/{month}/{day}/{office}
 BASE_URL = "https://www.venite.app/pray/en/Rite-II/bcp1979"
@@ -981,7 +1036,9 @@ def _fix_sc_span_spaces(soup: BeautifulSoup) -> None:
         nxt = span.next_sibling
         if isinstance(nxt, NavigableString) and nxt:
             first_char = str(nxt)[0]
-            if not first_char.isspace() and first_char not in ',;:.!?)]':
+            # Closing punctuation (including the curly apostrophe of "Lord’s"
+            # and closing quotes) must hug the word before it.
+            if not first_char.isspace() and first_char not in ',;:.!?)]’”\'"':
                 nxt.replace_with(" " + str(nxt))
 
         # Remove the span wrapper; its text content stays in place
@@ -1088,7 +1145,15 @@ def _add_lesson_citations(soup: BeautifulSoup) -> None:
                     heading_el = child
                     break
         if heading_el is not None:
-            heading_el.append(f" ({citation})")
+            # Append inside the heading's own <p> so the citation stays on the
+            # same line (appending to the surrounding block puts it below).
+            target = heading_el
+            if heading_el.name != "p":
+                for para in heading_el.find_all("p"):
+                    if " ".join(para.get_text().split()).lower().startswith("a reading from"):
+                        target = para
+                        break
+            target.append(f" ({citation})")
 
 
 # ---------------------------------------------------------------------------
@@ -1166,6 +1231,12 @@ def _add_section_headings(soup: BeautifulSoup, office_name: str = "") -> None:
         "lord's prayer":              "The Lord's Prayer",
         "suffrages":                  "Suffrages",
     }
+    # Invitatory canticles: labelled like psalms/canticles, not sections.
+    _ldf_canticle_map = {
+        "venite": "Venite", "venite (bcp)": "Venite",
+        "jubilate": "Jubilate", "jubilate (bcp)": "Jubilate",
+        "pascha nostrum": "Pascha Nostrum",
+    }
     injected_sections: set = set()
     for ldf_h in soup.find_all("ldf-heading"):
         label = ldf_h.get("data-ldf-label", "").strip()
@@ -1176,6 +1247,15 @@ def _add_section_headings(soup: BeautifulSoup, office_name: str = "") -> None:
             h.string = mapped
             ldf_h.insert_before(h)
             injected_sections.add(mapped)
+
+    # The Venite / Jubilate / Pascha Nostrum are ldf-psalm elements whose
+    # label is the canticle's name; give them a heading like any canticle.
+    for ldf_p in soup.find_all(["ldf-psalm", "ldf-heading"]):
+        canticle = _ldf_canticle_map.get(ldf_p.get("data-ldf-label", "").strip().lower())
+        if canticle and not any(
+            " ".join(x.get_text().split()) == canticle for x in soup.find_all("h3")
+        ):
+            _insert_h3_before(ldf_p, canticle, css="canticle-heading")
 
     # ── B. Text-pattern fallback ──────────────────────────────────────────
     # Only inject headings for sections not already added via A above.
@@ -1231,7 +1311,11 @@ def _add_section_headings(soup: BeautifulSoup, office_name: str = "") -> None:
             names = {1: "The First Lesson", 2: "The Second Lesson", 3: "The Third Lesson"}
             for i, br_div in enumerate(lesson_divs, start=1):
                 label = names.get(i, f"Lesson {i}") if len(lesson_divs) > 1 else "The Lesson"
-                if not _prev_is_heading(br_div):
+                # The "The Lessons" section heading directly precedes the first
+                # lesson, so only skip if a lesson heading is already there.
+                art  = br_div.find_parent("article") or br_div
+                prev = art.find_previous_sibling()
+                if not (prev and "lesson-heading" in (prev.get("class") or [])):
                     _insert_h4_before(br_div, label)
 
     # B4. The Apostles' Creed
@@ -1272,18 +1356,22 @@ def _add_section_headings(soup: BeautifulSoup, office_name: str = "") -> None:
                 t = _norm(el)
                 if "lord, have mercy" in t and "christ, have mercy" in t:
                     if not _prev_is_heading(el):
-                        _insert_h3_before(el, "Kyrie")
+                        _insert_h3_before(el, "The Prayers")
                     found_prayers = True
                     break
 
-    # B6. The Kyrie — Noonday Prayer and Compline only.
-    #     Inserted as an h4 subsection within The Prayers.
-    if _is_noonday_or_compline:
+    # B6. Compline: the "Into your hands" responsory is headed "Responsory";
+    #     The Prayers (Kyrie, Lord's Prayer, collects) begin at the Kyrie —
+    #     the same place they begin in Noonday Prayer.
+    if office_name == "Compline":
+        for h in soup.find_all("h3"):
+            if " ".join(h.get_text().split()) == "The Prayers":
+                h.string = "Responsory"
         for preces in soup.find_all("div", class_="preces-block"):
             t = _norm(preces)
             if "lord, have mercy" in t and "christ, have mercy" in t:
                 if not _prev_is_heading(preces):
-                    _insert_h4_before(preces, "Kyrie", css="lesson-heading")
+                    _insert_h3_before(preces, "The Prayers")
                 break
 
     # B7. Closing Prayer — Noonday Prayer only.
@@ -1303,7 +1391,7 @@ def _add_section_headings(soup: BeautifulSoup, office_name: str = "") -> None:
         for el in soup.find_all(string=re.compile(r"guide us waking", re.I)):
             art = el.find_parent("article") or el.parent
             if not _prev_is_heading(art):
-                _insert_h3_before(art, "Nunc Dimittis")
+                _insert_h3_before(art, "Nunc Dimittis", css="canticle-heading")
             break
 
     # B9. Closing Prayer — Compline only.
@@ -1322,6 +1410,67 @@ def _add_section_headings(soup: BeautifulSoup, office_name: str = "") -> None:
                 if not _prev_is_heading(art):
                     _insert_h3_before(art, "Closing Prayer")
                 break
+
+    # B10. Opening Sentence — Morning and Evening Prayer.
+    #      The seasonal scripture sentence precedes every other heading.
+    if office_name in ("Morning Prayer", "Evening Prayer"):
+        first_br = soup.find("div", class_="bible-reading")
+        if (first_br is not None and first_br.find_previous("h3") is None
+                and not _prev_is_heading(first_br)):
+            _insert_h3_before(first_br, "Opening Sentence")
+
+    # B11. Absolution — the prayer that follows the Confession of Sin.
+    for art in soup.find_all("article"):
+        if art.find("article"):
+            continue          # only the innermost article
+        if _norm(art).startswith("almighty god have mercy on us, forgive us all our sins"):
+            if not _prev_is_heading(art):
+                _insert_h3_before(art, "Absolution", css="subsection-heading")
+            break
+
+
+# ---------------------------------------------------------------------------
+# 12b. Flatten drop caps; strip venite.app's framework markup
+# ---------------------------------------------------------------------------
+
+def _flatten_dropcaps(soup: BeautifulSoup) -> None:
+    """
+    venite.app wraps an initial letter as <span class="firstword"><span
+    class="drop">P</span>urify</span>.  Merge it back into plain text so no
+    reader can break the word apart.
+    """
+    for span in soup.find_all("span", class_=["drop", "firstword"]):
+        span.unwrap()
+    if hasattr(soup, "smooth"):
+        soup.smooth()           # merge adjacent text nodes
+
+
+def _strip_framework_markup(soup: BeautifulSoup) -> None:
+    """
+    Last step: remove everything venite.app's Angular/Stencil app left behind
+    that an EPUB does not need — comments, custom <ldf-*>/<ion-*> elements
+    (unwrapped; their children stay), framework class names, and every
+    attribute except `class`
+    (this drops hundreds of empty or auto-generated ids per page and keeps
+    the XHTML valid).
+    """
+    for c in soup.find_all(string=lambda t: isinstance(t, Comment)):
+        c.extract()
+    for el in soup.find_all(
+        lambda t: t.name and (t.name.startswith("ldf-") or t.name.startswith("ion-"))
+    ):
+        el.unwrap()
+    # Framework class names (sc-ldf-*, hydrated …) are noise, except the two
+    # the stylesheet still targets.
+    keep_sc = {"sc-ldf-psalm", "sc-ldf-refrain"}
+    for el in soup.find_all(True):
+        classes = [
+            c for c in (el.get("class") or [])
+            if c in keep_sc or not (c.startswith("sc-") or c == "hydrated")
+        ]
+        el.attrs = {"class": classes} if classes else {}
+    if hasattr(soup, "smooth"):
+        soup.smooth()
 
 
 # ---------------------------------------------------------------------------
@@ -1634,6 +1783,143 @@ def _add_collect_structure(soup: BeautifulSoup, office_name: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
+# 14b. Name The Lord's Prayer and the Suffrages
+# ---------------------------------------------------------------------------
+
+def _add_prayer_headings(soup: BeautifulSoup) -> None:
+    """
+    Head "The Lord's Prayer" and "Suffrages" wherever an office has them, in
+    the same style as the collect headings ("The Collect(s) of the Day").
+
+    Runs after the collect headings are in place: _add_collect_structure
+    renames every collect-heading in Compline, so these must come later.
+    """
+    def _norm(el) -> str:
+        return " ".join(el.get_text().split()).lower()
+
+    def _art(el):
+        return el.find_parent("article") or el
+
+    def _prev_is_heading(art) -> bool:
+        sib = art.find_previous_sibling()
+        while sib and isinstance(sib, NavigableString):
+            sib = sib.find_previous_sibling()
+        return bool(sib and getattr(sib, "name", "") in ("h1", "h2", "h3", "h4"))
+
+    done: set = set()
+
+    def _label(art, text: str) -> None:
+        if id(art) in done:
+            return
+        done.add(id(art))
+        if _prev_is_heading(art):
+            return
+        sib = art.find_previous_sibling()
+        while sib and isinstance(sib, NavigableString):
+            sib = sib.find_previous_sibling()
+        if sib is not None and getattr(sib, "name", "") == "article":
+            art.insert_before(soup.new_tag("hr", attrs={"class": "collect-break"}))
+        h = soup.new_tag("h3", attrs={"class": "collect-heading"})
+        h.string = text
+        art.insert_before(h)
+
+    # The Lord's Prayer — by venite.app label where present (Morning and
+    # Evening Prayer) …
+    for el in soup.find_all("ldf-text"):
+        label = el.get("data-ldf-label", "").strip().lower().replace("’", "'")
+        if label == "the lord's prayer":
+            _label(_art(el), "The Lord's Prayer")
+    # … otherwise by its opening words (Noonday Prayer, Compline).
+    for art in soup.find_all("article"):
+        if art.find("article"):
+            continue                      # innermost articles only
+        if _norm(art).startswith("our father, who art in heaven"):
+            _label(art, "The Lord's Prayer")
+
+    # Suffrages A / B — by label, or by the opening of Suffrages A.
+    for el in soup.find_all("ldf-responsive-prayer"):
+        if el.get("data-ldf-label", "").strip().lower().startswith("suffrages"):
+            _label(_art(el), "Suffrages")
+    for art in soup.find_all("article"):
+        if art.find("article"):
+            continue
+        if _norm(art).startswith("show us your mercy, o lord"):
+            _label(art, "Suffrages")
+
+
+# ---------------------------------------------------------------------------
+# 14c. Compact edition: let the device handle indents and line breaks
+# ---------------------------------------------------------------------------
+
+_SENTENCE_END = (".", "?", "!", ".”", "?”", "!”", ".\"", "?\"", "!\"")
+
+
+def _ends_sentence(text: str) -> bool:
+    return text.rstrip().endswith(_SENTENCE_END)
+
+
+def _compact_reflow(soup: BeautifulSoup) -> None:
+    """
+    Flow text instead of hard-wrapping it, for small displays where indented
+    and short lines wrap awkwardly.
+
+      • Psalms and canticles: every verse/half-verse pair (the indented
+        second line) becomes one flowing line.
+      • Prayers set with hard line breaks (Confession, Creed, General
+        Thanksgiving …): a break is kept only where a sentence ends.
+      • The Lord's Prayer: its short lines are joined the same way, so it
+        reads as five sentences.
+    """
+    # Psalms and canticles
+    for text_div in soup.find_all("div", class_="text"):
+        lines = text_div.find_all("div", class_=["verse", "halfverse"], recursive=False)
+        if not lines:
+            continue
+        others = [
+            c for c in text_div.children
+            if not (isinstance(c, NavigableString) and not c.strip())
+            and c not in lines and getattr(c, "name", "") != "br"
+        ]
+        if others:
+            continue                     # unexpected content: leave untouched
+        para = soup.new_tag("p", attrs={"class": "psalm-verse"})
+        for i, line in enumerate(lines):
+            if i:
+                para.append(" ")
+            for child in list(line.contents):
+                para.append(child.extract())
+        text_div.replace_with(para)
+
+    # Hard line breaks inside prayers
+    for br in list(soup.find_all("br")):
+        prev = br.find_previous(string=True)
+        while prev is not None and not prev.strip():
+            prev = prev.find_previous(string=True)
+        if prev is None:
+            continue
+        if not _ends_sentence(str(prev)):
+            br.replace_with(" ")
+
+    # The Lord's Prayer: one <p> per short line -> join until a sentence ends
+    for art in soup.find_all("article"):
+        if art.find("article"):
+            continue
+        if " ".join(art.get_text().split()).lower().startswith("our father, who art"):
+            paras = art.find_all("p", class_="text-body")
+            keep = None
+            for para in paras:
+                if keep is not None and not _ends_sentence(keep.get_text()):
+                    keep.append(" ")
+                    for child in list(para.contents):
+                        keep.append(child.extract())
+                    para.decompose()
+                else:
+                    keep = para
+    if hasattr(soup, "smooth"):
+        soup.smooth()
+
+
+# ---------------------------------------------------------------------------
 # 15. Filter Compline to a single collect
 # ---------------------------------------------------------------------------
 
@@ -1695,10 +1981,13 @@ def process_office_html(
     d: date,
     office_name: str,
     debug: bool = False,
+    compact: bool = False,
 ) -> str:
     """
     Parse and format raw HTML from venite.app into clean XHTML for the EPUB.
     Returns an HTML fragment string (no <html>/<body> wrappers).
+
+    compact – flow indented and hard-wrapped lines (see _compact_reflow).
     """
     soup = BeautifulSoup(raw_html, "lxml")
 
@@ -1737,13 +2026,18 @@ def process_office_html(
     _remove_verse_numbers(working)       # <sup> verse numbers in lessons
     _add_lesson_citations(working)       # append (Book chapter:verse) to lesson headings
     _add_section_headings(working, office_name)  # inject missing liturgical headings
+    _flatten_dropcaps(working)           # "<span drop>P</span>urify" -> "Purify"
     _fix_sc_span_spaces(working)         # spaces around "Lord"/"God" spans
     _remove_bcp_page_refs(working)       # BCP p. XX references
     _add_structural_separators(working)  # <hr> at major section transitions
     _add_collect_structure(working, office_name)  # h4 headings + separators for collects
     if office_name == "Compline":
         _filter_compline_collect(working)    # keep only "Keep watch, dear Lord…"
+    _add_prayer_headings(working)        # "The Lord's Prayer", "Suffrages"
     _clean_empty_elements(working)
+    if compact:
+        _compact_reflow(working)         # merge verse/half-verse, flow prayers
+    _strip_framework_markup(working)     # drop ldf-*/ion-* wrappers, ids, styles
 
     body = working.find("body")
     if body:
@@ -1760,55 +2054,89 @@ EPUB_CSS = """\
 
 /* ═══════════════════════════════════════════════════════════════════════
    BCP Daily Office — EPUB stylesheet
+
+   Deliberately light: no font-family and no absolute sizes, so the reader's
+   own font and size settings always win.  Hierarchy, from loudest to
+   quietest:
+     h1 day · h2 office · h3.section-heading · h3 item headings (psalm,
+     canticle, lesson, collect) · h3.subsection-heading
    ═══════════════════════════════════════════════════════════════════════ */
 
-/* ── Body ── */
 body {
-    font-family: Georgia, "Times New Roman", serif;
-    font-size: 1em;
-    line-height: 1.7;
+    line-height: 1.5;
     margin: 0;
-    padding: 0.8em 1em;
+    padding: 0.5em 0.8em;
     color: #000;
 }
 
-/* ── Day heading (chapter title) ── */
+/* ── Day heading and orientation line (first office of each day) ── */
 h1.day-header {
     font-size: 1.5em;
     text-align: center;
-    margin: 0.8em 0 0.6em;
-    padding-bottom: 0.3em;
+    margin: 0.6em 0 0.2em;
+}
+p.day-subtitle {
+    text-align: center;
+    font-style: italic;
+    font-size: 1.1em;
+    margin: 0.1em 0;
+}
+p.day-meta {
+    text-align: center;
+    font-size: 0.85em;
+    margin: 0.1em 0 1em;
+    color: #444;
+}
+
+/* ── Office heading (one office per chapter file) ── */
+h2.office-heading {
+    font-size: 1.3em;
+    font-variant: small-caps;
+    letter-spacing: 0.06em;
+    text-align: center;
+    margin: 0.4em 0 0;
+    padding: 0.5em 0;
+    border-top: 2px solid #333;
     border-bottom: 2px solid #333;
 }
+p.office-date {
+    text-align: center;
+    font-size: 0.85em;
+    margin: 0.4em 0 0;
+    color: #444;
+}
 
-/* ── Office heading (Morning Prayer, Evening Prayer …) ──
-   Page break before each office so offices open on a fresh screen.   */
-h2.office-heading {
-    font-size: 1.2em;
+/* ── Major section headings (Confession, Invitatory, The Lessons …) ── */
+h3 {
+    font-size: 1.05em;
+    font-weight: bold;
+    margin: 1.8em 0 0.4em;
+}
+h3.section-heading {
     font-variant: small-caps;
     letter-spacing: 0.05em;
-    text-align: center;
-    margin: 0;
-    padding: 0.5em 0;
-    border-top: 1px solid #555;
+    padding-bottom: 0.15em;
     border-bottom: 1px solid #555;
-    page-break-before: always;
-}
-/* Keep the day heading on the same page as the first office heading */
-h1.day-header + .office-section h2.office-heading {
-    page-break-before: avoid;
 }
 
-/* ── All section headings — unified style ── */
-h3 {
+/* ── Item headings: psalms, canticles, lessons, collects ── */
+h3.psalm-heading,
+h3.canticle-heading,
+h3.lesson-heading,
+h3.collect-heading {
     font-size: 1em;
-    font-variant: small-caps;
-    letter-spacing: 0.04em;
-    font-weight: bold;
-    font-style: normal;
-    margin: 2em 0 0.4em;
-    padding-bottom: 0.15em;
-    border-bottom: 1px dotted #aaa;
+    font-style: italic;
+    margin: 1.4em 0 0.3em;
+    border: none;
+}
+
+/* ── Quietest level: small labels inside a section (Absolution, …) ── */
+h3.subsection-heading {
+    font-size: 0.95em;
+    font-style: italic;
+    font-weight: normal;
+    margin: 1.2em 0 0.3em;
+    border: none;
 }
 
 h5, h6 {
@@ -1826,7 +2154,6 @@ p.citation-ref {
     color: #444;
 }
 
-/* ── Inline scripture citation (short readings, same style as Gloria Patri) ── */
 span.inline-citation {
     font-style: italic;
 }
@@ -1837,48 +2164,41 @@ p {
     text-indent: 0;
 }
 
-/* ── Collect / feast-day titles ── */
 p.collect-title {
     font-weight: bold;
     font-size: 0.92em;
     margin: 1.5em 0 0.3em;
 }
 
-/* ── Article wrapper — breathing room between every liturgical unit ── */
-article.sc-ldf-liturgy {
+article {
     margin-top: 1em;
 }
 
-/* ── Unison / prayer text ── */
 .text-body {
     margin: 0.3em 0;
 }
 
-/* ── Responsive prayers (preces / suffrages) ── */
+/* ── Responsive prayers: officiant in roman, people in bold ── */
 div.preces-block {
     margin: 0.5em 0 0.8em;
 }
 p.preces-versicle {
     margin: 0;
-    padding-left: 0;
 }
-p.preces-response {
+p.preces-response,
+p.preces-response-inline,
+span.response {
     margin: 0;
-    padding-left: 0;
+    font-weight: bold;
 }
-/* Short call-and-response pairs (Kyrie, versicles) — no indent */
-p.preces-response-inline {
-    margin: 0;
-    padding-left: 0;
+span.response {
+    display: inline;
 }
-/* Extra spacing after "For you have redeemed me…" before "Keep us, O Lord…" */
 p.preces-section-end {
     margin-bottom: 1.4em;
 }
-
-/* ── Response / Amen ── */
-span.response {
-    display: inline;
+p.preces-letuspray {
+    margin-top: 1.4em;
 }
 
 /* ── Psalm structure ── */
@@ -1886,10 +2206,7 @@ div.psalm-parent {
     margin-top: 0.6em;
     margin-bottom: 1.2em;
 }
-p.psalm {
-    margin: 0;
-    padding: 0;
-}
+p.psalm,
 div.text {
     margin: 0;
     padding: 0;
@@ -1938,53 +2255,46 @@ div.bible-reading {
 div.bible-reading p {
     margin: 0.4em 0;
 }
+p.reading-response {
+    margin-top: 1em;
+}
 sup {
     display: none;
 }
 
-
-/* ── Office section wrapper ── */
-div.office-section {
-    margin-bottom: 2em;
-}
-
-/* ── TOC page ── */
-nav#toc ol {
-    list-style: none;
-    padding-left: 0;
-}
-nav#toc li {
-    padding: 0.15em 0;
-}
-nav#toc li.month-section {
-    font-weight: bold;
-    margin-top: 0.8em;
-}
-nav#toc li.day-entry {
-    padding-left: 1em;
-}
-
-/* ── Structural separator between major liturgical sections ── */
+/* ── Separators between liturgical sections ── */
 hr.office-break {
     border: none;
     margin: 1.2em 0;
 }
-
-/* ── Separator between consecutive named collects ── */
 hr.collect-break {
     border: none;
     margin: 0.8em 0;
 }
 
-
-/* ── "Thanks be to God" response after a short reading ── */
-p.reading-response {
-    margin-top: 1em;
+/* ── Title page and Seasons & Sundays page ── */
+div.title-page {
+    text-align: center;
+    margin-top: 3em;
 }
-
-/* ── "Let us pray" versicle — extra top spacing before the collects ── */
-p.preces-letuspray {
-    margin-top: 1.4em;
+p.title-day {
+    font-size: 1.15em;
+    font-style: italic;
+}
+p.title-meta {
+    font-size: 0.9em;
+    color: #444;
+}
+h1.page-title {
+    text-align: center;
+    margin: 0.6em 0;
+}
+ul.seasons-list {
+    list-style: none;
+    padding-left: 0.5em;
+}
+ul.seasons-list li {
+    margin: 0.3em 0;
 }
 
 /* ── Errors ── */
@@ -1992,93 +2302,385 @@ p.error { color: #800; }
 """
 
 
-def _make_day_xhtml(d: date, offices: Dict[str, str]) -> str:
-    """
-    Build the complete XHTML source for one calendar day's chapter.
+# Compact edition (--compact): for small e-ink readers such as the Xteink X4,
+# whose firmware has little memory and only basic CSS support.  Nothing here
+# depends on indents, borders, small-caps, letter-spacing or absolute sizes;
+# margins, fonts and line spacing are left to the device.
+COMPACT_CSS = """\
+@charset "UTF-8";
 
-    `offices` maps office slug → processed HTML string.
-    """
-    title    = day_ordinal(d)
-    sections = []
+h1, h2, p.day-subtitle, p.day-meta, p.office-date,
+div.title-page, h1.page-title { text-align: center; }
 
-    for slug, name in OFFICES:
-        content = offices.get(slug, "")
-        section = (
-            f'<div class="office-section">\n'
+h1.day-header   { font-size: 1.3em; margin: 0.5em 0 0.2em; }
+h2.office-heading { font-size: 1.2em; margin: 0.6em 0 0.4em; }
+p.day-subtitle  { font-style: italic; margin: 0.1em 0; }
+p.day-meta, p.office-date, p.title-meta { font-size: 0.85em; margin: 0.1em 0 0.8em; }
+
+h3 { font-size: 1em; font-weight: bold; margin: 1.2em 0 0.3em; }
+h3.psalm-heading, h3.canticle-heading, h3.lesson-heading,
+h3.collect-heading, h3.subsection-heading { font-style: italic; }
+h3.subsection-heading { font-weight: normal; }
+
+p { margin: 0.35em 0; text-indent: 0; }
+p.psalm-verse { margin: 0.4em 0; }
+p.citation-ref, span.inline-citation { font-style: italic; }
+p.preces-response, p.preces-response-inline, span.response { font-weight: bold; }
+p.preces-versicle, p.preces-response, p.preces-response-inline { margin: 0; }
+
+div.antiphon, div.repeat-antiphon, div.gloria, p.gloria, p.gloria-text,
+div.sc-ldf-refrain { font-style: italic; }
+
+hr.office-break, hr.collect-break { border: none; margin: 0.6em 0; }
+br.sc-ldf-psalm, sup { display: none; }
+ul.seasons-list { list-style: none; }
+p.error { color: #800; }
+"""
+
+
+# ---------------------------------------------------------------------------
+# Data model: one chapter file per office, grouped into days
+# ---------------------------------------------------------------------------
+
+@dataclass
+class OfficeChapter:
+    slug:     str
+    name:     str
+    chapter:  "epub.EpubHtml"
+
+
+@dataclass
+class DayEntry:
+    date:    date
+    info:    LitDay
+    offices: List[OfficeChapter]
+
+
+def _office_filename(d: date, slug: str) -> str:
+    return f"day_{d.strftime('%Y_%m_%d')}_{slug}.xhtml"
+
+
+def _make_office_xhtml(
+    d: date, info: LitDay, name: str, content: str, first_of_day: bool,
+) -> str:
+    """
+    Build the XHTML for one office on one day.
+
+    The first office of each day opens with the day heading and orientation
+    line (liturgical day, season, customary colour); later offices carry a
+    smaller date line so each chapter is self-explanatory.
+    """
+    title = day_ordinal(d)
+    if not content:
+        content = '<p class="error"><em>Content unavailable</em></p>\n'
+
+    if first_of_day:
+        head = (
+            f'<h1 class="day-header" id="top">{title}</h1>\n'
+            f'<p class="day-subtitle">{html.escape(info.name)}</p>\n'
+            f'<p class="day-meta">{_SEASON_DISPLAY[info.season]} · '
+            f'Customary colour: {info.color}</p>\n'
             f'<h2 class="office-heading">{name}</h2>\n'
         )
-        if content:
-            section += content
-        else:
-            section += '<p class="error"><em>Content unavailable</em></p>\n'
-        section += "</div>\n"
-        sections.append(section)
+    else:
+        head = (
+            f'<h2 class="office-heading" id="top">{name}</h2>\n'
+            f'<p class="office-date">{title} · {html.escape(info.name)}</p>\n'
+        )
 
-    body_content = "\n".join(sections)
+    xhtml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE html>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">\n'
+        "<head>\n"
+        f'  <title>{name}: {title}</title>\n'
+        '  <link rel="stylesheet" type="text/css" href="../style/main.css"/>\n'
+        "</head>\n"
+        "<body>\n"
+        f"{head}{content}"
+        "</body>\n"
+        "</html>\n"
+    )
+    return xhtml
 
+
+def build_day_entry(
+    d: date,
+    offices: List[Tuple[str, str]],
+    office_content: Dict[str, str],
+    css_item: "epub.EpubItem",
+) -> DayEntry:
+    """Turn the processed HTML of one day's offices into EPUB chapters."""
+    info   = liturgical_day(d)
+    chapters: List[OfficeChapter] = []
+    for i, (slug, name) in enumerate(offices):
+        xhtml = _make_office_xhtml(
+            d, info, name, office_content.get(slug, ""), first_of_day=(i == 0),
+        )
+        ch = epub.EpubHtml(
+            title=f"{name}, {day_ordinal(d)}",
+            file_name=_office_filename(d, slug),
+            lang="en",
+        )
+        ch.content = xhtml.encode("utf-8")
+        ch.add_item(css_item)
+        chapters.append(OfficeChapter(slug, name, ch))
+    return DayEntry(d, info, chapters)
+
+
+# ---------------------------------------------------------------------------
+# Covers
+# ---------------------------------------------------------------------------
+
+@functools.lru_cache(maxsize=None)
+def _read_cover(season: Optional[str]) -> Optional[Tuple[bytes, str, str]]:
+    """Return (bytes, mime type, filename) for the best matching cover."""
+    names: List[str] = []
+    if season:
+        slug = season.lower().replace(" ", "-")
+        names += [f"cover_{slug}.{ext}" for ext in ("jpg", "jpeg", "png")]
+    names += ["cover.jpg", "cover.jpeg", "cover.png"]
+    for n in names:
+        p = _SCRIPT_DIR / n
+        if p.exists():
+            mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+            return p.read_bytes(), mime, n
+    return None
+
+
+# Xteink X4 (v1): 4.3" e-ink, 800 x 480 grayscale, held in portrait.
+COMPACT_COVER_SIZE = (480, 800)
+
+
+def _compact_cover(
+    cover: Optional[Tuple[bytes, str, str]],
+) -> Optional[Tuple[bytes, str, str]]:
+    """
+    Shrink a cover to the compact reader's screen: grayscale, at most
+    480x800, baseline (non-progressive) JPEG.  Needs Pillow; without it the
+    cover is used as it is.
+    """
+    if cover is None:
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        print("  (Pillow not installed — compact cover left at full size; "
+              "pip install Pillow to shrink it)")
+        return cover
+    from io import BytesIO
+    img = Image.open(BytesIO(cover[0])).convert("L")
+    img.thumbnail(COMPACT_COVER_SIZE)
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=85, progressive=False, optimize=False)
+    return buf.getvalue(), "image/jpeg", cover[2]
+
+
+def _cover_for(entries: List[DayEntry]) -> Optional[Tuple[bytes, str, str]]:
+    """Seasonal cover when every day is in one season, else the generic one."""
+    seasons = {e.info.season for e in entries}
+    return _read_cover(next(iter(seasons)) if len(seasons) == 1 else None)
+
+
+# ---------------------------------------------------------------------------
+# Front matter and table of contents
+# ---------------------------------------------------------------------------
+
+def _xhtml_page(title: str, body: str) -> str:
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE html>\n'
         '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">\n'
         "<head>\n"
-        f'  <title>{title}</title>\n'
+        f'  <title>{html.escape(title)}</title>\n'
         '  <link rel="stylesheet" type="text/css" href="../style/main.css"/>\n'
         "</head>\n"
-        "<body>\n"
-        f'<h1 class="day-header" id="top">{title}</h1>\n'
-        f"{body_content}"
-        "</body>\n"
+        f"<body>\n{body}</body>\n"
         "</html>\n"
     )
 
 
-def _make_title_xhtml(title_label: str) -> str:
-    """
-    Build the title-page XHTML.
-
-    title_label – e.g. '2026', 'March 2026', 'March 15, 2026'
-    """
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<!DOCTYPE html>\n'
-        '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">\n'
-        "<head>\n"
-        f'  <title>Daily Office: {title_label}</title>\n'
-        '  <link rel="stylesheet" type="text/css" href="../style/main.css"/>\n'
-        "</head>\n"
-        "<body>\n"
-        '<div style="text-align:center; margin-top:3em;">\n'
-        f'<h1>The Book of Common Prayer<br/>Daily Office</h1>\n'
-        f'<h2>{title_label}</h2>\n'
+def _make_title_xhtml(
+    title_label: str,
+    offices: List[Tuple[str, str]],
+    entries: List[DayEntry],
+    compact: bool = False,
+) -> str:
+    """Title page: scope, date range (or the day itself) and offices included."""
+    lines = ""
+    if len(entries) == 1:
+        e = entries[0]
+        lines = (
+            f'<p class="title-day">{html.escape(e.info.name)}</p>\n'
+            f'<p class="title-meta">{_SEASON_DISPLAY[e.info.season]} · '
+            f'Customary colour: {e.info.color}</p>\n'
+        )
+    elif entries:
+        lines = (
+            f'<p class="title-meta">{day_ordinal(entries[0].date)} – '
+            f'{day_ordinal(entries[-1].date)}</p>\n'
+        )
+    body = (
+        '<div class="title-page">\n'
+        '<h1>The Book of Common Prayer<br/>Daily Office</h1>\n'
+        f'<h2>{html.escape(title_label)}</h2>\n'
+        f'{lines}'
         "<p><em>The Episcopal Church</em></p>\n"
         "<p><em>Rite II · NRSV · 1979 BCP Psalter</em></p>\n"
         "<hr/>\n"
-        "<p><em>Morning Prayer · Noonday Prayer · Evening Prayer · Compline</em></p>\n"
-        "</div>\n"
-        "</body>\n"
-        "</html>\n"
+        f"<p><em>{' · '.join(n for _, n in offices)}</em></p>\n"
+        + ("<p><em>Compact edition for small e-ink readers</em></p>\n" if compact else "")
+        + "</div>\n"
     )
+    return _xhtml_page(f"Daily Office: {title_label}", body)
+
+
+def _group_runs(items: list, key) -> List[Tuple[object, list]]:
+    """Group consecutive items that share key(item)."""
+    runs: List[Tuple[object, list]] = []
+    for it in items:
+        k = key(it)
+        if runs and runs[-1][0] == k:
+            runs[-1][1].append(it)
+        else:
+            runs.append((k, [it]))
+    return runs
+
+
+def _first_href(e: DayEntry) -> str:
+    return f"{e.offices[0].chapter.file_name}#top"
+
+
+def _day_label(e: DayEntry) -> str:
+    """e.g. 'Dec 20 · The Fourth Sunday of Advent' or 'Dec 21 · Monday'."""
+    d    = e.date
+    tail = e.info.name if e.info.special else d.strftime("%A")
+    return f"{d.strftime('%b')} {d.day} · {tail}"
+
+
+def _range_label(group: List[DayEntry]) -> str:
+    a, b = group[0].date, group[-1].date
+    if a == b:
+        return f"{a.strftime('%b')} {a.day}"
+    if a.month == b.month:
+        return f"{a.strftime('%b')} {a.day}–{b.day}"
+    return f"{a.strftime('%b')} {a.day}–{b.strftime('%b')} {b.day}"
+
+
+def _link(href: str, title: str) -> "epub.Link":
+    return epub.Link(href, title, uid=re.sub(r"[^A-Za-z0-9_-]", "-", href))
+
+
+def _office_nodes(e: DayEntry) -> list:
+    return [_link(f"{oc.chapter.file_name}#top", oc.name) for oc in e.offices]
+
+
+def _day_node(e: DayEntry):
+    """A day: its offices nested under it (a plain link if only one office)."""
+    kids = _office_nodes(e)
+    if len(kids) == 1:
+        return _link(_first_href(e), f"{_day_label(e)} · {e.offices[0].name}")
+    return (epub.Section(_day_label(e), _first_href(e)), tuple(kids))
+
+
+def _build_toc(
+    entries: List[DayEntry], toc_mode: str, extra_front: list, compact: bool = False,
+) -> list:
+    """
+    Nested table of contents.
+
+      one day         Office
+      calendar mode   Month → Day → Office
+      liturgical mode Season → Week → Day → Office   (Week → Day → Office
+                      when the book covers a single season)
+      compact         one flat list, "Sun Dec 20 · Morning Prayer" — no
+                      nesting, for readers navigated with buttons only
+    """
+    if len(entries) == 1:
+        return extra_front + _office_nodes(entries[0])
+
+    if compact:
+        flat = list(extra_front)
+        for e in entries:
+            stamp = f"{e.date.strftime('%a %b')} {e.date.day}"
+            for oc in e.offices:
+                flat.append(_link(f"{oc.chapter.file_name}#top", f"{stamp} · {oc.name}"))
+        return flat
+
+    toc: list = list(extra_front)
+
+    if toc_mode == "liturgical":
+        def week_nodes(group: List[DayEntry]) -> list:
+            nodes = []
+            for (_, week), days in _group_runs(group, lambda e: (e.info.season, e.info.week)):
+                title = f"{week} · {_range_label(days)}"
+                nodes.append((epub.Section(title, _first_href(days[0])),
+                              tuple(_day_node(e) for e in days)))
+            return nodes
+
+        season_runs = _group_runs(entries, lambda e: e.info.season)
+        if len(season_runs) == 1:
+            toc += week_nodes(entries)
+        else:
+            for season, group in season_runs:
+                toc.append((
+                    epub.Section(_SEASON_DISPLAY[season], _first_href(group[0])),
+                    tuple(week_nodes(group)),
+                ))
+        return toc
+
+    for (year, month), group in _group_runs(entries, lambda e: (e.date.year, e.date.month)):
+        title = f"{date(year, month, 1).strftime('%B')} {year}"
+        toc.append((epub.Section(title, _first_href(group[0])),
+                    tuple(_day_node(e) for e in group)))
+    return toc
+
+
+def _make_seasons_xhtml(entries: List[DayEntry]) -> str:
+    """'Seasons & Sundays' page: a link to the start of every week."""
+    parts = ['<h1 class="page-title">Seasons &amp; Sundays</h1>\n']
+    for season, group in _group_runs(entries, lambda e: e.info.season):
+        parts.append(f"<h2>{html.escape(_SEASON_DISPLAY[season])}</h2>\n"
+                     '<ul class="seasons-list">\n')
+        for week, days in _group_runs(group, lambda e: e.info.week):
+            first = days[0]
+            parts.append(
+                f'<li><a href="{_first_href(first)}">{html.escape(week)}</a> '
+                f'· {_range_label(days)}</li>\n'
+            )
+        parts.append("</ul>\n")
+    return _xhtml_page("Seasons & Sundays", "".join(parts))
+
+
+# Books longer than this get the "Seasons & Sundays" page.
+_SEASONS_PAGE_MIN_DAYS = 28
 
 
 def build_epub(
     title_label: str,
     identifier_suffix: str,
-    chapters: List[Tuple[date, epub.EpubHtml]],
-    css_item: epub.EpubItem,
-    cover_bytes: Optional[bytes] = None,
-    cover_media_type: str = "image/jpeg",
-) -> epub.EpubBook:
+    entries: List[DayEntry],
+    css_item: "epub.EpubItem",
+    cover: Optional[Tuple[bytes, str, str]] = None,
+    offices: Optional[List[Tuple[str, str]]] = None,
+    toc_mode: str = "calendar",
+    compact: bool = False,
+) -> "epub.EpubBook":
     """
     Assemble the final EPUB book object.
 
-    title_label      – human-readable scope string, e.g. '2026', 'March 2026',
-                       or 'March 15, 2026'
-    identifier_suffix – used in the book's unique ID, e.g. '2026',
-                       '2026-03', '2026-03-15'
-    cover_bytes      – raw image bytes for the cover, or None to omit
-    cover_media_type – MIME type of the cover image ('image/jpeg' or 'image/png')
+    title_label       – human-readable scope, e.g. '2027', 'March 2027'
+    identifier_suffix – used in the book's unique ID, e.g. '2027-03'
+    entries           – the days to include, in order
+    cover             – (bytes, mime type, filename) or None to omit
+    offices           – offices included (default: all four)
+    toc_mode          – 'calendar' (Month → Day → Office) or 'liturgical'
+                        (Season → Week → Day → Office)
+    compact           – compact edition (title page note, small grayscale cover)
     """
+    offices   = offices or list(OFFICES)
     full_title = f"Daily Office: {title_label}"
+    office_names = [n for _, n in offices]
 
     book = epub.EpubBook()
     book.set_identifier(f"bcp-daily-office-{identifier_suffix}")
@@ -2086,95 +2688,75 @@ def build_epub(
     book.set_language("en")
     book.add_author("The Episcopal Church")
     book.add_metadata(
-        "DC",
-        "description",
+        "DC", "description",
         (
-            f"Pre-formatted Daily Offices (Morning Prayer, Noonday Prayer, "
-            f"Evening Prayer, and Compline) from the 1979 Book of Common Prayer "
-            f"for {title_label}.  Rite II, NRSV, 1979 BCP Psalter."
+            f"Pre-formatted Daily Offices ({', '.join(office_names)}) from the "
+            f"1979 Book of Common Prayer for {title_label}.  "
+            "Rite II, NRSV, 1979 BCP Psalter."
+            + ("  Compact edition for small e-ink readers." if compact else "")
         ),
     )
     book.add_metadata("DC", "subject", "Religion; Prayer; Anglican; Episcopal")
-
     book.add_item(css_item)
+    if compact:
+        cover = _compact_cover(cover)
 
     # ── Cover image and cover page ───────────────────────────────────────
-    # Use ebooklib's dedicated EpubCover / EpubCoverHtml types so that EPUB
-    # readers correctly identify the cover in the OPF manifest and guide.
     cover_page_item: Optional[epub.EpubHtml] = None
-    if cover_bytes:
+    if cover:
+        cover_bytes, cover_media_type, _ = cover
         ext = "png" if cover_media_type == "image/png" else "jpg"
         cover_img_filename = f"images/cover.{ext}"
 
-        # EpubCover sets properties="cover-image" in the OPF manifest
-        cover_img = epub.EpubCover(
-            uid="cover-image",
-            file_name=cover_img_filename,
-        )
+        cover_img = epub.EpubCover(uid="cover-image", file_name=cover_img_filename)
         cover_img.media_type = cover_media_type
         cover_img.content = cover_bytes
         book.add_item(cover_img)
 
         # <meta name="cover"> for EPUB 2 / older readers
-        book.add_metadata(
-            None, "meta", "", {"name": "cover", "content": "cover-image"}
-        )
+        book.add_metadata(None, "meta", "", {"name": "cover", "content": "cover-image"})
 
-        # Full-bleed cover page using EpubCoverHtml
         cover_page_item = epub.EpubCoverHtml(
-            title="Cover",
-            file_name="cover.xhtml",
-            image_name=cover_img_filename,
+            title="Cover", file_name="cover.xhtml", image_name=cover_img_filename,
         )
         book.add_item(cover_page_item)
 
     # ── Title page ───────────────────────────────────────────────────────
-    title_page = epub.EpubHtml(
-        title=full_title,
-        file_name="title.xhtml",
-        lang="en",
-    )
-    title_page.content = _make_title_xhtml(title_label).encode("utf-8")
+    title_page = epub.EpubHtml(title=full_title, file_name="title.xhtml", lang="en")
+    title_page.content = _make_title_xhtml(
+        title_label, offices, entries, compact).encode("utf-8")
     title_page.add_item(css_item)
     book.add_item(title_page)
 
-    # Add all day chapters
-    for _, chapter in chapters:
-        book.add_item(chapter)
-
-    # ── TOC grouped by month ─────────────────────────────────────────────
-    monthly_groups: Dict[str, List[epub.EpubHtml]] = {}
-    for d, chapter in chapters:
-        month_key = d.strftime("%B %Y")
-        monthly_groups.setdefault(month_key, []).append(chapter)
-
-    toc: list = []
-    for month_name, month_chapters in monthly_groups.items():
-        # Use epub.Link with "#top" fragment so every reader navigates to the
-        # h1.day-header (id="top") rather than a remembered scroll position or
-        # the first substantive content element (which would be Morning Prayer).
-        links = tuple(
-            epub.Link(
-                href=ch.file_name + "#top",
-                title=ch.title,
-                uid=ch.id or ch.file_name,
-            )
-            for ch in month_chapters
+    # ── Optional Seasons & Sundays page (long books only) ────────────────
+    seasons_page: Optional[epub.EpubHtml] = None
+    extra_front: list = []
+    if len(entries) > _SEASONS_PAGE_MIN_DAYS:
+        seasons_page = epub.EpubHtml(
+            title="Seasons & Sundays", file_name="seasons.xhtml", lang="en",
         )
-        toc.append((epub.Section(month_name), links))
+        seasons_page.content = _make_seasons_xhtml(entries).encode("utf-8")
+        seasons_page.add_item(css_item)
+        book.add_item(seasons_page)
+        extra_front.append(_link("seasons.xhtml", "Seasons & Sundays"))
 
-    book.toc = toc
+    # ── Chapters: one file per office ────────────────────────────────────
+    chapters: List["epub.EpubHtml"] = []
+    for e in entries:
+        for oc in e.offices:
+            book.add_item(oc.chapter)
+            chapters.append(oc.chapter)
 
-    # Navigation documents
+    book.toc = _build_toc(entries, toc_mode, extra_front, compact)
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
 
-    # Spine: cover (if present) → nav → title → day chapters
-    spine_front = []
-    if cover_page_item:
-        spine_front.append(cover_page_item)
-    book.spine = spine_front + ["nav", title_page] + [ch for _, ch in chapters]
-
+    spine_front = [cover_page_item] if cover_page_item else []
+    book.spine = (
+        spine_front + ["nav", title_page]
+        + ([seasons_page] if seasons_page else [])
+        + chapters
+    )
     return book
 
 
@@ -2182,67 +2764,19 @@ def build_epub(
 # Main
 # ===========================================================================
 
-async def run(
+async def _collect_entries(
     days: List[date],
-    title_label: str,
-    identifier_suffix: str,
-    output_file: str,
+    offices: List[Tuple[str, str]],
+    css_item: "epub.EpubItem",
     debug: bool,
-) -> None:
+    compact: bool = False,
+) -> List[DayEntry]:
     """
-    Core generator.
-
-    days             – ordered list of calendar dates to include
-    title_label      – human-readable scope label for title page / metadata
-    identifier_suffix – slug used in EPUB identifier and output filename
-    output_file      – path of the .epub file to write
-    debug            – if True, dump raw HTML for pages with missing selectors
+    Fetch (or load from cache) and process every office on every day, in a
+    single browser session, and return one DayEntry per day.
     """
-    total_pages = len(days) * len(OFFICES)
+    entries: List[DayEntry] = []
 
-    cover_found = next((c for c in COVER_CANDIDATES if c.exists()), None)
-
-    print(f"\nBCP Daily Office eBook Generator")
-    print(f"══════════════════════════════════════════")
-    print(f"Scope:    {title_label}")
-    print(f"Days:     {len(days)}")
-    print(f"Offices:  {len(OFFICES)} per day  ({', '.join(n for _, n in OFFICES)})")
-    print(f"Pages:    {total_pages} total")
-    print(f"Cover:    {cover_found.name if cover_found else '(none — place cover.jpg next to script)'}")
-    print(f"Cache:    {CACHE_DIR.resolve()}")
-    print(f"Output:   {output_file}")
-    print()
-
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Count already-cached pages
-    cached_count = sum(
-        1 for d in days for slug, _ in OFFICES if cache_path(d, slug).exists()
-    )
-    to_fetch = total_pages - cached_count
-    print(f"Cached:   {cached_count}/{total_pages} pages")
-    if to_fetch > 0:
-        print(
-            f"Fetching: {to_fetch} pages  "
-            f"(~{to_fetch * 15 // 60} min estimated, may vary)"
-        )
-    print()
-
-    # ------------------------------------------------------------------
-    # Prepare EPUB skeleton
-    # ------------------------------------------------------------------
-    css_item = epub.EpubItem(
-        uid="style-main",
-        file_name="style/main.css",
-        media_type="text/css",
-        content=EPUB_CSS.encode("utf-8"),
-    )
-
-    chapters: List[Tuple[date, epub.EpubHtml]] = []
-
-    # ------------------------------------------------------------------
-    # Playwright browser session
-    # ------------------------------------------------------------------
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -2255,55 +2789,34 @@ async def run(
             locale="en-US",
         )
 
-        # Seed localStorage display preferences
         print("Configuring browser preferences…")
         await configure_localstorage(context)
         print("Done.\n")
 
         for i, d in enumerate(days):
-            label = day_ordinal(d)
             already_cached = all(
-                cache_path(d, slug).exists() for slug, _ in OFFICES
+                cache_path(d, slug).exists() for slug, _ in offices
+            )
+            print(f"[{i + 1:3d}/{len(days)}] {day_ordinal(d)}  ", end="", flush=True)
+
+            results = await asyncio.gather(
+                *[fetch_office_html(context, d, slug, name) for slug, name in offices],
+                return_exceptions=True,
             )
 
-            print(
-                f"[{i + 1:3d}/{len(days)}] {label}  ",
-                end="",
-                flush=True,
-            )
-
-            # ---- Fetch all 4 offices concurrently ----
-            fetch_tasks = [
-                fetch_office_html(context, d, slug, name)
-                for slug, name in OFFICES
-            ]
-            results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
-
-            # ---- Process HTML ----
             office_content: Dict[str, str] = {}
-            for (slug, name), result in zip(OFFICES, results):
+            for (slug, name), result in zip(offices, results):
                 if isinstance(result, Exception):
                     print(f"\n  Error {name}: {result}")
                     office_content[slug] = ""
-                elif result:
+                elif isinstance(result, str) and result:
                     office_content[slug] = process_office_html(
-                        result, d, name, debug=debug
+                        result, d, name, debug=debug, compact=compact
                     )
                 else:
                     office_content[slug] = ""
 
-            # ---- Build chapter ----
-            xhtml    = _make_day_xhtml(d, office_content)
-            filename = f"day_{d.strftime('%Y_%m_%d')}.xhtml"
-            chapter  = epub.EpubHtml(
-                title    = label,
-                file_name= filename,
-                lang     = "en",
-            )
-            chapter.content = xhtml.encode("utf-8")
-            chapter.add_item(css_item)
-            chapters.append((d, chapter))
-
+            entries.append(build_day_entry(d, offices, office_content, css_item))
             print("✓")
 
             # Polite delay only when actually fetching (not from cache)
@@ -2312,47 +2825,135 @@ async def run(
 
         await browser.close()
 
-    # ------------------------------------------------------------------
-    # Compile and write EPUB
-    # ------------------------------------------------------------------
-    # Look for a cover image placed next to this script
-    cover_bytes: Optional[bytes] = None
-    cover_media_type = "image/jpeg"
-    for candidate in COVER_CANDIDATES:
-        if candidate.exists():
-            cover_bytes = candidate.read_bytes()
-            cover_media_type = (
-                "image/png" if candidate.suffix.lower() == ".png" else "image/jpeg"
-            )
-            print(f"\nCover:    {candidate.name}")
-            break
+    return entries
 
-    print(f"\nAssembling EPUB ({len(chapters)} chapters)…")
-    book = build_epub(
-        title_label, identifier_suffix, chapters, css_item,
-        cover_bytes, cover_media_type,
+
+def _make_css_item(compact: bool = False) -> "epub.EpubItem":
+    return epub.EpubItem(
+        uid="style-main",
+        file_name="style/main.css",
+        media_type="text/css",
+        content=(COMPACT_CSS if compact else EPUB_CSS).encode("utf-8"),
     )
-    epub.write_epub(output_file, book)
-    size_mb = os.path.getsize(output_file) / 1_048_576
-    print(f"Saved: {output_file}  ({size_mb:.1f} MB)")
 
-    # ------------------------------------------------------------------
-    # Clean up cache files for the days that were generated
-    # ------------------------------------------------------------------
+
+def _report_cache(days: List[date], offices: List[Tuple[str, str]]) -> None:
+    """Print how much is already downloaded, and what is left to fetch."""
+    total  = len(days) * len(offices)
+    cached = sum(1 for d in days for slug, _ in offices if cache_path(d, slug).exists())
+    to_fetch = total - cached
+    print(f"Cached:   {cached}/{total} pages")
+    if cached and to_fetch:
+        print(f"Resuming: {cached} pages were already downloaded by an earlier run")
+    if to_fetch > 0:
+        print(
+            f"Fetching: {to_fetch} pages  "
+            f"(~{to_fetch * 15 // 60} min estimated, may vary)"
+        )
+    print()
+
+
+def _cleanup_cache(days: List[date], offices: List[Tuple[str, str]]) -> None:
+    """Delete cached pages for the generated days (and the cache dir if empty)."""
     removed = 0
     for d in days:
-        for slug, _ in OFFICES:
+        for slug, _ in offices:
             cp = cache_path(d, slug)
             if cp.exists():
                 cp.unlink()
                 removed += 1
     if removed:
         print(f"Cache: removed {removed} file(s) from {CACHE_DIR}")
-        # Remove the cache directory itself if it is now empty
         try:
             CACHE_DIR.rmdir()
         except OSError:
             pass  # not empty (files from other runs remain)
+
+
+def _validate_epub(path: Path) -> None:
+    """Run epubcheck on *path* if it is installed."""
+    exe = shutil.which("epubcheck")
+    if not exe:
+        print("  (epubcheck not found — skipping validation; "
+              "install with 'brew install epubcheck')")
+        return
+    result = subprocess.run([exe, str(path)], capture_output=True, text=True)
+    tail   = (result.stdout + result.stderr).strip().splitlines()[-3:]
+    status = "valid" if result.returncode == 0 else "PROBLEMS FOUND"
+    print(f"  epubcheck: {status}")
+    for line in tail:
+        print(f"    {line}")
+
+
+async def run(
+    days: List[date],
+    title_label: str,
+    identifier_suffix: str,
+    output_file: str,
+    debug: bool,
+    offices: Optional[List[Tuple[str, str]]] = None,
+    keep_cache: bool = False,
+    validate: bool = False,
+    toc_mode: str = "calendar",
+    compact: bool = False,
+) -> None:
+    """
+    Core generator.
+
+    days              – ordered list of calendar dates to include
+    title_label       – human-readable scope label for title page / metadata
+    identifier_suffix – slug used in EPUB identifier
+    output_file       – path of the .epub file to write
+    debug             – if True, dump raw HTML for pages with missing selectors
+    offices           – offices to include (default: all four)
+    keep_cache        – keep downloaded pages instead of deleting them on success
+    validate          – run epubcheck on the result (if installed)
+    toc_mode          – 'calendar' or 'liturgical' (see build_epub)
+    compact           – build the compact edition for small e-ink readers
+    """
+    offices     = offices or list(OFFICES)
+    total_pages = len(days) * len(offices)
+    cover_found = _read_cover(None)
+
+    print(f"\nBCP Daily Office eBook Generator")
+    print(f"══════════════════════════════════════════")
+    print(f"Scope:    {title_label}")
+    print(f"Days:     {len(days)}")
+    print(f"Offices:  {len(offices)} per day  ({', '.join(n for _, n in offices)})")
+    if compact:
+        print("Edition:  compact (Xteink X4 and similar small e-ink readers)")
+    print(f"Pages:    {total_pages} total")
+    print(f"Cover:    {cover_found[2] if cover_found else '(none — place cover.jpg next to script)'}")
+    print(f"Cache:    {CACHE_DIR.resolve()}")
+    print(f"Output:   {output_file}")
+    print()
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _report_cache(days, offices)
+
+    css_item = _make_css_item(compact)
+    entries  = await _collect_entries(days, offices, css_item, debug, compact)
+
+    cover = _cover_for(entries)
+    if cover:
+        print(f"\nCover:    {cover[2]}")
+
+    n_files = sum(len(e.offices) for e in entries)
+    print(f"\nAssembling EPUB ({len(entries)} days, {n_files} chapters)…")
+    book = build_epub(
+        title_label, identifier_suffix, entries, css_item, cover, offices, toc_mode,
+        compact,
+    )
+    epub.write_epub(output_file, book)
+    size_mb = os.path.getsize(output_file) / 1_048_576
+    print(f"Saved: {output_file}  ({size_mb:.1f} MB)")
+    if validate:
+        _validate_epub(Path(output_file))
+
+    if keep_cache:
+        print(f"Cache: kept in {CACHE_DIR} (--keep-cache)")
+    else:
+        _cleanup_cache(days, offices)
 
     print("\nDone!")
 
@@ -2406,6 +3007,18 @@ def _parse_date(value: str) -> date:
 def _days_for_year(year: int) -> List[date]:
     days, cur = [], date(year, 1, 1)
     while cur.year == year:
+        days.append(cur)
+        cur += timedelta(days=1)
+    return days
+
+
+def _days_for_liturgical_year(year: int) -> List[date]:
+    """Days of liturgical year *year*: Advent Sunday of year-1 through the
+    day before Advent Sunday of *year* (the year is named for the calendar
+    year in which it ends, e.g. 2027 = Nov 29, 2026 - Nov 27, 2027)."""
+    cur, end = _advent_sunday(year - 1), _advent_sunday(year)
+    days = []
+    while cur < end:
         days.append(cur)
         cur += timedelta(days=1)
     return days
@@ -2528,6 +3141,185 @@ def _days_for_season(year: int, season: str) -> List[date]:
 
 
 # ---------------------------------------------------------------------------
+# Liturgical calendar: day names, weeks, seasons and customary colours
+#
+# Used for the orientation line at the top of each day, the grouped table of
+# contents and seasonal covers.  Covers the Sundays, the principal feasts and
+# the special weekdays of Lent, Holy Week and Easter Week.  Lesser feasts and
+# saints' days are not named here (the Collect of the Day, fetched from
+# venite.app, still carries them).
+# ---------------------------------------------------------------------------
+
+_ORD_WORDS = {1: "First", 2: "Second", 3: "Third", 4: "Fourth",
+              5: "Fifth", 6: "Sixth", 7: "Seventh"}
+
+# Display names for the canonical seasons (the key stays the short name).
+_SEASON_DISPLAY: Dict[str, str] = {
+    "Advent": "Advent", "Christmas": "Christmas", "Epiphany": "Epiphany",
+    "Lent": "Lent", "Holy Week": "Holy Week", "Easter": "Easter",
+    "Pentecost": "Season after Pentecost",
+}
+
+# Week label for days that precede the first Sunday of their season.
+_PRE_SUNDAY_WEEK: Dict[str, str] = {
+    "Christmas": "Christmas Week",
+    "Epiphany":  "The Epiphany",
+    "Lent":      "Ash Wednesday Week",
+}
+
+
+@dataclass(frozen=True)
+class LitDay:
+    """What the Church calls a given day."""
+    name:    str    # e.g. 'The Fourth Sunday of Advent' or 'Monday, Week of Advent 4'
+    season:  str    # canonical season key (see _CANONICAL_SEASONS)
+    week:    str    # e.g. 'Advent 4', 'Proper 12'
+    color:   str    # customary liturgical colour
+    special: bool   # True for Sundays, feasts and named days (not plain weekdays)
+
+
+def _season_of(d: date) -> str:
+    """Canonical season key for *d* (seasons here do not overlap)."""
+    y      = d.year
+    easter = _easter(y)
+    if d >= _advent_sunday(y):
+        return "Advent" if d <= date(y, 12, 24) else "Christmas"
+    if d <= date(y, 1, 5):
+        return "Christmas"
+    if d < easter - timedelta(days=46):
+        return "Epiphany"
+    if d < easter - timedelta(days=7):
+        return "Lent"
+    if d < easter:
+        return "Holy Week"
+    if d < easter + timedelta(days=49):
+        return "Easter"
+    return "Pentecost"
+
+
+def _sunday_info(d: date, season: str) -> Tuple[str, str]:
+    """(full name, short week label) for Sunday *d* in *season*."""
+    y      = d.year
+    easter = _easter(y)
+
+    if season == "Advent":
+        n = (d - _advent_sunday(y)).days // 7 + 1
+        return f"The {_ORD_WORDS[n]} Sunday of Advent", f"Advent {n}"
+
+    if season == "Christmas":
+        xmas = date(y if d.month == 12 else y - 1, 12, 25)
+        n = ((d - xmas).days - 1) // 7 + 1
+        return f"The {_ORD_WORDS[n]} Sunday after Christmas Day", f"Christmas {n}"
+
+    if season == "Epiphany":
+        if d == easter - timedelta(days=49):
+            return "The Last Sunday after the Epiphany", "Last Epiphany"
+        n = ((d - date(y, 1, 6)).days - 1) // 7 + 1
+        if n == 1:
+            return ("The First Sunday after the Epiphany: The Baptism of Our Lord",
+                    "Epiphany 1")
+        return f"The {_ORD_WORDS[n]} Sunday after the Epiphany", f"Epiphany {n}"
+
+    if season == "Lent":
+        n = (d - (easter - timedelta(days=42))).days // 7 + 1
+        return f"The {_ORD_WORDS[n]} Sunday in Lent", f"Lent {n}"
+
+    if season == "Holy Week":
+        return "Palm Sunday: The Sunday of the Passion", "Holy Week"
+
+    if season == "Easter":
+        n = (d - easter).days // 7 + 1
+        if n == 1:
+            return "Easter Day: The Sunday of the Resurrection", "Easter Week"
+        return f"The {_ORD_WORDS[n]} Sunday of Easter", f"Easter {n}"
+
+    # Pentecost season
+    if d == easter + timedelta(days=49):
+        return "The Day of Pentecost", "Pentecost"
+    if d == easter + timedelta(days=56):
+        return "Trinity Sunday", "Trinity"
+    n = (d - date(y, 5, 8)).days // 7 + 1          # Proper 1 = May 8-14, ...
+    if n == 29:
+        return "Proper 29: The Last Sunday after Pentecost (Christ the King)", "Proper 29"
+    return f"Proper {n}", f"Proper {n}"
+
+
+def _principal_feast(d: date, easter: date) -> Optional[Tuple[str, str]]:
+    """(name, colour) when *d* is a principal feast that outranks the day."""
+    if (d.month, d.day) == (12, 25):
+        return "The Nativity of Our Lord: Christmas Day", "White"
+    if (d.month, d.day) == (1, 1):
+        return "The Holy Name of Our Lord Jesus Christ", "White"
+    if (d.month, d.day) == (1, 6):
+        return "The Epiphany of Our Lord", "White"
+    if (d.month, d.day) == (11, 1):
+        return "All Saints' Day", "White"
+    if d == easter + timedelta(days=39):
+        return "Ascension Day", "White"
+    return None
+
+
+def liturgical_day(d: date) -> LitDay:
+    """Describe *d* in terms of the 1979 BCP calendar."""
+    y      = d.year
+    easter = _easter(y)
+    season = _season_of(d)
+    wd     = d.strftime("%A")
+    is_sun = d.weekday() == 6
+
+    # Week label: the Sunday on or before d, if it belongs to the same season.
+    sun = d - timedelta(days=(d.weekday() + 1) % 7)
+    if _season_of(sun) == season:
+        week = _sunday_info(sun, season)[1]
+    else:
+        week = _PRE_SUNDAY_WEEK.get(season, _SEASON_DISPLAY[season])
+
+    # Customary colour by season (refined below for special days).
+    color = {
+        "Advent": "Blue or purple", "Christmas": "White", "Lent": "Purple",
+        "Holy Week": "Purple", "Easter": "White", "Pentecost": "Green",
+        "Epiphany": "Green",
+    }[season]
+
+    name, special = f"{wd}, Week of {week}", False
+    feast = _principal_feast(d, easter)
+
+    if feast:
+        name, color = feast
+        special = True
+    elif is_sun:
+        name, week_short = _sunday_info(d, season)
+        special = True
+        if season == "Epiphany" and (week_short in ("Epiphany 1", "Last Epiphany")):
+            color = "White"
+        elif season == "Holy Week":
+            color = "Red"
+        elif season == "Pentecost":
+            if week_short == "Pentecost":
+                color = "Red"
+            elif week_short in ("Trinity", "Proper 29"):
+                color = "White"
+    elif season == "Holy Week":
+        special = True
+        if d == easter - timedelta(days=3):
+            name, color = "Maundy Thursday", "White"
+        elif d == easter - timedelta(days=2):
+            name, color = "Good Friday", "Red"
+        elif d == easter - timedelta(days=1):
+            name = "Holy Saturday"
+        else:
+            name = f"{wd} in Holy Week"
+    elif season == "Easter" and d < easter + timedelta(days=7):
+        name, special = f"{wd} in Easter Week", True
+    elif season == "Lent" and d == easter - timedelta(days=46):
+        name, special = "Ash Wednesday", True
+    elif season == "Lent" and d < easter - timedelta(days=42):
+        name, special = f"{wd} after Ash Wednesday", True
+
+    return LitDay(name=name, season=season, week=week, color=color, special=special)
+
+
+# ---------------------------------------------------------------------------
 # Full-package generator  (--package full)
 # ---------------------------------------------------------------------------
 
@@ -2537,7 +3329,14 @@ _CANONICAL_SEASONS: tuple = (
 )
 
 
-async def run_package(year: int, debug: bool) -> None:
+async def run_package(
+    year: int,
+    debug: bool,
+    offices: Optional[List[Tuple[str, str]]] = None,
+    keep_cache: bool = False,
+    validate: bool = False,
+    compact: bool = False,
+) -> None:
     """
     Fetch all days for *year* in one browser session, then assemble the
     complete EPUB package:
@@ -2545,177 +3344,112 @@ async def run_package(year: int, debug: bool) -> None:
       • 12 monthly EPUBs
       •  1 EPUB per day (365 or 366 files in a daily/ subfolder)
       •  1 EPUB per liturgical season (days filtered to the target year)
+      •  1 liturgical-year EPUB (Advent Sunday of year-1 through the day
+         before Advent Sunday of year)
 
     All output goes into  bcp_daily_office_{year}/  with a  daily/
-    subfolder for the per-day files.
+    subfolder for the per-day files.  With a reduced set of offices the
+    folder and file names carry a suffix such as  _morning_evening; the
+    compact edition adds  _compact.
     """
-    days      = _days_for_year(year)
-    out_dir   = Path(f"bcp_daily_office_{year}")
+    offices   = offices or list(OFFICES)
+    suffix    = _offices_suffix(offices) + ("_compact" if compact else "")
+    cal_days  = _days_for_year(year)
+    lit_days  = _days_for_liturgical_year(year)
+    days      = sorted(set(cal_days) | set(lit_days))
+    out_dir   = Path(f"bcp_daily_office_{year}{suffix}")
     daily_dir = out_dir / "daily"
     out_dir.mkdir(exist_ok=True)
     daily_dir.mkdir(exist_ok=True)
 
-    total_pages = len(days) * len(OFFICES)
-    cover_found = next((c for c in COVER_CANDIDATES if c.exists()), None)
+    total_pages = len(days) * len(offices)
+    cover_found = _read_cover(None)
 
     print(f"\nBCP Daily Office eBook Generator — Full Package")
     print(f"══════════════════════════════════════════════════")
     print(f"Year:     {year}")
-    print(f"Days:     {len(days)}")
-    print(f"Offices:  {len(OFFICES)} per day  ({', '.join(n for _, n in OFFICES)})")
+    print(f"Days:     {len(days)}  "
+          f"({len(cal_days)} calendar + liturgical year {lit_days[0]} to {lit_days[-1]})")
+    print(f"Offices:  {len(offices)} per day  ({', '.join(n for _, n in offices)})")
+    if compact:
+        print("Edition:  compact (Xteink X4 and similar small e-ink readers)")
     print(f"Pages:    {total_pages} total")
-    print(f"Cover:    {cover_found.name if cover_found else '(none — place cover.jpg next to script)'}")
+    print(f"Cover:    {cover_found[2] if cover_found else '(none — place cover.jpg next to script)'}")
     print(f"Cache:    {CACHE_DIR.resolve()}")
     print(f"Output:   {out_dir.resolve()}/")
     print()
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _report_cache(days, offices)
 
-    cached_count = sum(
-        1 for d in days for slug, _ in OFFICES if cache_path(d, slug).exists()
-    )
-    to_fetch = total_pages - cached_count
-    print(f"Cached:   {cached_count}/{total_pages} pages")
-    if to_fetch > 0:
-        print(
-            f"Fetching: {to_fetch} pages  "
-            f"(~{to_fetch * 15 // 60} min estimated, may vary)"
-        )
-    print()
-
-    # CSS item shared across all EPUBs
-    css_item = epub.EpubItem(
-        uid="style-main",
-        file_name="style/main.css",
-        media_type="text/css",
-        content=EPUB_CSS.encode("utf-8"),
-    )
-
-    # Load cover image once
-    cover_bytes: Optional[bytes] = None
-    cover_media_type = "image/jpeg"
-    for candidate in COVER_CANDIDATES:
-        if candidate.exists():
-            cover_bytes = candidate.read_bytes()
-            cover_media_type = (
-                "image/png" if candidate.suffix.lower() == ".png" else "image/jpeg"
-            )
-            print(f"Cover:    {candidate.name}\n")
-            break
-
-    # ── Fetch and process all days (single browser session) ──────────────
-    chapters: List[Tuple[date, epub.EpubHtml]] = []
-
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
-        context = await browser.new_context(
-            viewport={"width": 1280, "height": 900},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            locale="en-US",
-        )
-
-        print("Configuring browser preferences…")
-        await configure_localstorage(context)
-        print("Done.\n")
-
-        for i, d in enumerate(days):
-            label          = day_ordinal(d)
-            already_cached = all(
-                cache_path(d, slug).exists() for slug, _ in OFFICES
-            )
-
-            print(f"[{i + 1:3d}/{len(days)}] {label}  ", end="", flush=True)
-
-            fetch_tasks = [
-                fetch_office_html(context, d, slug, name)
-                for slug, name in OFFICES
-            ]
-            results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
-
-            office_content: Dict[str, str] = {}
-            for (slug, name), result in zip(OFFICES, results):
-                if isinstance(result, Exception):
-                    print(f"\n  Error {name}: {result}")
-                    office_content[slug] = ""
-                elif isinstance(result, str):
-                    office_content[slug] = process_office_html(
-                        result, d, name, debug=debug
-                    )
-                else:
-                    office_content[slug] = ""
-
-            xhtml    = _make_day_xhtml(d, office_content)
-            filename = f"day_{d.strftime('%Y_%m_%d')}.xhtml"
-            chapter  = epub.EpubHtml(title=label, file_name=filename, lang="en")
-            chapter.content = xhtml.encode("utf-8")
-            chapter.add_item(css_item)
-            chapters.append((d, chapter))
-
-            print("✓")
-
-            if not already_cached:
-                await asyncio.sleep(POLITE_DELAY)
-
-        await browser.close()
+    css_item    = _make_css_item(compact)
+    all_entries = await _collect_entries(days, offices, css_item, debug, compact)
+    entries     = [e for e in all_entries if e.date.year == year]
 
     # ── Assemble all EPUBs from the in-memory chapters ───────────────────
+    written = 0
+
     def _write(
         label: str,
         id_suffix: str,
-        subset: List[Tuple[date, epub.EpubHtml]],
+        subset: List[DayEntry],
         path: Path,
         *,
+        toc_mode: str = "calendar",
         verbose: bool = True,
+        check: bool = True,
     ) -> None:
         """Build one EPUB from *subset* and write it to *path*."""
+        nonlocal written
         if not subset:
             return
         book = build_epub(
-            label, id_suffix, subset, css_item, cover_bytes, cover_media_type,
+            label, id_suffix + suffix.replace("_", "-"), subset, css_item,
+            _cover_for(subset), offices, toc_mode, compact,
         )
         epub.write_epub(str(path), book)
+        written += 1
         if verbose:
             size_mb = path.stat().st_size / 1_048_576
             print(f"  {path.name}  ({size_mb:.1f} MB)")
+        if validate and check:
+            _validate_epub(path)
 
     # Full year
     print(f"\n── Full year ──────────────────────────────────────────────────────")
-    _write(str(year), str(year), chapters,
-           out_dir / f"bcp_daily_office_{year}.epub")
+    _write(str(year), str(year), entries,
+           out_dir / f"bcp_daily_office_{year}{suffix}.epub")
 
     # Monthly
     print(f"\n── Monthly ────────────────────────────────────────────────────────")
     for month in range(1, 13):
-        mc = [(d, ch) for d, ch in chapters if d.month == month]
+        mc = [e for e in entries if e.date.month == month]
         if not mc:
             continue
         mname = date(year, month, 1).strftime("%B")
         _write(f"{mname} {year}", f"{year}-{month:02d}", mc,
-               out_dir / f"bcp_daily_office_{year}_{mname}.epub")
+               out_dir / f"bcp_daily_office_{year}_{mname}{suffix}.epub")
 
     # Daily (progress counter replaces per-file output to avoid 365 lines)
-    print(f"\n── Daily ({len(chapters)} files) ──────────────────────────────────────────────")
-    for count, (d, ch) in enumerate(chapters, 1):
-        _write(day_ordinal(d), d.strftime("%Y-%m-%d"), [(d, ch)],
-               daily_dir / f"bcp_daily_office_{d.strftime('%Y_%m_%d')}.epub",
-               verbose=False)
-        print(f"\r  {count}/{len(chapters)}", end="", flush=True)
+    print(f"\n── Daily ({len(entries)} files) ──────────────────────────────────────────────")
+    for count, e in enumerate(entries, 1):
+        _write(day_ordinal(e.date), e.date.strftime("%Y-%m-%d"), [e],
+               daily_dir / f"bcp_daily_office_{e.date.strftime('%Y_%m_%d')}{suffix}.epub",
+               verbose=False, check=False)
+        print(f"\r  {count}/{len(entries)}", end="", flush=True)
     print()   # newline after running counter
 
     # Liturgical seasons (season days filtered to those within the target year)
     print(f"\n── Liturgical seasons ─────────────────────────────────────────────")
     for season in _CANONICAL_SEASONS:
         season_day_set = set(_days_for_season(year, season))
-        sc = [(d, ch) for d, ch in chapters if d in season_day_set]
+        sc = [e for e in entries if e.date in season_day_set]
         if not sc:
             continue
         slug = season.replace(" ", "_")
         _write(f"{season} {year}", f"{year}-{slug}", sc,
-               out_dir / f"bcp_daily_office_{year}_{slug}.epub")
+               out_dir / f"bcp_daily_office_{year}_{slug}{suffix}.epub",
+               toc_mode="liturgical")
         # Warn when the season's full span extends beyond the target year
         if any(d.year != year for d in season_day_set):
             print(
@@ -2723,27 +3457,22 @@ async def run_package(year: int, debug: bool) -> None:
                 f"only days within {year} are included."
             )
 
-    # ── Cache cleanup ─────────────────────────────────────────────────────
-    removed = 0
-    for d in days:
-        for slug, _ in OFFICES:
-            cp = cache_path(d, slug)
-            if cp.exists():
-                cp.unlink()
-                removed += 1
-    if removed:
-        print(f"\nCache: removed {removed} file(s) from {CACHE_DIR}")
-        try:
-            CACHE_DIR.rmdir()
-        except OSError:
-            pass
+    # Liturgical year
+    print(f"\n── Liturgical year ────────────────────────────────────────────────")
+    lit_set = set(lit_days)
+    lc = [e for e in all_entries if e.date in lit_set]
+    _write(f"Liturgical Year {year}", f"{year}-liturgical", lc,
+           out_dir / f"bcp_daily_office_{year}_liturgical_year{suffix}.epub",
+           toc_mode="liturgical")
 
-    n_season_epubs = sum(
-        1 for s in _CANONICAL_SEASONS
-        if any(d in set(_days_for_season(year, s)) for d, _ in chapters)
-    )
-    total_epubs = 1 + 12 + len(chapters) + n_season_epubs
-    print(f"\nDone!  {total_epubs} EPUBs written to {out_dir.resolve()}/")
+    # ── Cache cleanup ─────────────────────────────────────────────────────
+    if keep_cache:
+        print(f"\nCache: kept in {CACHE_DIR} (--keep-cache)")
+    else:
+        print()
+        _cleanup_cache(days, offices)
+
+    print(f"\nDone!  {written} EPUBs written to {out_dir.resolve()}/")
 
 
 def main() -> None:
@@ -2752,25 +3481,32 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  %(prog)s                          # full year 2026\n"
-            "  %(prog)s --year 2027              # full year 2027\n"
-            "  %(prog)s --month 3                # March 2026\n"
+            "  %(prog)s --year 2027              # full calendar year 2027\n"
+            "  %(prog)s --month 3                # March 2027\n"
             "  %(prog)s --year 2027 --month March\n"
-            "  %(prog)s --date 2026-03-15        # single day\n"
-            "  %(prog)s --season lent            # Lent 2026\n"
+            "  %(prog)s --date 2027-03-15        # single day\n"
+            "  %(prog)s --liturgical-year        # Advent 2026 - Nov 2027\n"
+            "  %(prog)s --season lent            # Lent 2027\n"
             "  %(prog)s --year 2027 --season advent\n"
             "  %(prog)s --year 2027 --package full  # complete package\n"
+            "  %(prog)s --month 3 --offices morning,evening   # two offices only\n"
+            "  %(prog)s --date 2027-03-15 --compact            # small e-ink readers\n"
             "\n"
             "Liturgical seasons: Advent, Christmas, Epiphany, Lent,\n"
             "  Holy Week, Easter, Pentecost  (case-insensitive)\n"
             "  --year refers to the calendar year in which the season starts.\n"
+            "\n"
+            "Offices: morning, noonday, evening, compline (default: all four).\n"
         ),
     )
     parser.add_argument(
         "--year",
         type=int,
-        default=DEFAULT_YEAR,
-        help=f"Calendar year (default: {DEFAULT_YEAR})",
+        default=None,
+        help=(
+            f"Calendar year (default: {DEFAULT_YEAR}). On its own, generates "
+            "the full calendar year; also sets the year for the other options"
+        ),
     )
 
     scope = parser.add_mutually_exclusive_group()
@@ -2796,16 +3532,61 @@ def main() -> None:
         ),
     )
     scope.add_argument(
+        "--liturgical-year",
+        action="store_true",
+        help=(
+            "Generate the liturgical year ending in --year: from the First "
+            "Sunday of Advent of the previous year through the day before "
+            "the next Advent Sunday (e.g. 2027 = 2026-11-29 to 2027-11-27)"
+        ),
+    )
+    scope.add_argument(
         "--package",
         choices=["full"],
         metavar="TYPE",
         help=(
             "Generate the complete EPUB package for the year (TYPE: full): "
-            "full-year, 12 monthly, all daily, and all liturgical season EPUBs. "
+            "full-year, 12 monthly, all daily, all liturgical season, and "
+            "liturgical-year EPUBs. "
             "Output goes to bcp_daily_office_{year}/"
         ),
     )
 
+    parser.add_argument(
+        "--offices",
+        type=_parse_offices,
+        default=list(OFFICES),
+        metavar="LIST",
+        help=(
+            "Which offices to include, comma-separated: morning, noonday, "
+            "evening, compline, or 'all' (default: all). For example "
+            "'--offices morning,evening' skips Noonday Prayer and Compline"
+        ),
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help=(
+            "Build the compact edition for small e-ink readers such as the "
+            "Xteink X4: verse and half-verse lines are joined (no indents), "
+            "hard line breaks flow, the stylesheet is minimal, and the cover "
+            "is shrunk to 480x800 grayscale (needs Pillow). Filenames get "
+            "a '_compact' suffix"
+        ),
+    )
+    parser.add_argument(
+        "--keep-cache",
+        action="store_true",
+        help=(
+            f"Keep the downloaded pages in {CACHE_DIR}/ after a successful "
+            "run (they are deleted by default)"
+        ),
+    )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="Run epubcheck on each EPUB written (if epubcheck is installed)",
+    )
     parser.add_argument(
         "--debug-html",
         action="store_true",
@@ -2813,10 +3594,33 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # A scope must be chosen explicitly; --year on its own means "full year".
+    if not (args.year or args.month or args.date or args.season
+            or args.liturgical_year or args.package):
+        parser.error(
+            "nothing to generate: choose one of --year, --month, --date, "
+            "--season, --liturgical-year or --package full"
+        )
+    if args.year is None:
+        args.year = DEFAULT_YEAR
+    if not args.offices:
+        parser.error("--offices selected no offices")
+
+    offices = args.offices
+    # '' when all four offices; '_compact' is added for the compact edition
+    suffix  = _offices_suffix(offices) + ("_compact" if args.compact else "")
+    id_tail = suffix.replace("_", "-")
+
     # ---- Full-package mode -----------------------------------------------
     if args.package:
-        asyncio.run(run_package(year=args.year, debug=args.debug_html))
+        _run_or_explain(run_package(
+            year=args.year, debug=args.debug_html, offices=offices,
+            keep_cache=args.keep_cache, validate=args.validate,
+            compact=args.compact,
+        ))
         return
+
+    toc_mode = "calendar"
 
     # ---- Resolve the date list and descriptive labels --------------------
     if args.date:
@@ -2824,7 +3628,7 @@ def main() -> None:
         days         = [d]
         title_label  = day_ordinal(d)
         id_suffix    = d.strftime("%Y-%m-%d")
-        output_file  = f"bcp_daily_office_{d.strftime('%Y_%m_%d')}.epub"
+        output_file  = f"bcp_daily_office_{d.strftime('%Y_%m_%d')}"
 
     elif args.month:
         month        = args.month
@@ -2833,7 +3637,7 @@ def main() -> None:
         month_name   = date(year, month, 1).strftime("%B")
         title_label  = f"{month_name} {year}"
         id_suffix    = f"{year}-{month:02d}"
-        output_file  = f"bcp_daily_office_{year}_{month_name}.epub"
+        output_file  = f"bcp_daily_office_{year}_{month_name}"
 
     elif args.season:
         season       = args.season
@@ -2842,24 +3646,54 @@ def main() -> None:
         season_slug  = season.replace(" ", "_")
         title_label  = f"{season} {year}"
         id_suffix    = f"{year}-{season_slug}"
-        output_file  = f"bcp_daily_office_{year}_{season_slug}.epub"
+        output_file  = f"bcp_daily_office_{year}_{season_slug}"
+        toc_mode     = "liturgical"
+
+    elif args.liturgical_year:
+        year         = args.year
+        days         = _days_for_liturgical_year(year)
+        title_label  = f"Liturgical Year {year}"
+        id_suffix    = f"{year}-liturgical"
+        output_file  = f"bcp_daily_office_{year}_liturgical_year"
+        toc_mode     = "liturgical"
 
     else:
         year         = args.year
         days         = _days_for_year(year)
         title_label  = str(year)
         id_suffix    = str(year)
-        output_file  = f"bcp_daily_office_{year}.epub"
+        output_file  = f"bcp_daily_office_{year}"
 
-    asyncio.run(
+    _run_or_explain(
         run(
             days             = days,
             title_label      = title_label,
-            identifier_suffix= id_suffix,
-            output_file      = output_file,
+            identifier_suffix= id_suffix + id_tail,
+            output_file      = f"{output_file}{suffix}.epub",
             debug            = args.debug_html,
+            offices          = offices,
+            keep_cache       = args.keep_cache,
+            validate         = args.validate,
+            toc_mode         = toc_mode,
+            compact          = args.compact,
         )
     )
+
+
+def _run_or_explain(coro) -> None:
+    """Run the async job; on Ctrl-C or a crash, say how to resume."""
+    resume = (
+        f"Pages already downloaded are kept in {CACHE_DIR}/ — "
+        "run the same command again to resume."
+    )
+    try:
+        asyncio.run(coro)
+    except KeyboardInterrupt:
+        print(f"\nInterrupted. {resume}")
+        sys.exit(130)
+    except Exception:
+        print(f"\nStopped by an error. {resume}", file=sys.stderr)
+        raise
 
 
 if __name__ == "__main__":

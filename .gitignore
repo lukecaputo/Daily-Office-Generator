@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Downloaded venite.app pages (deleted automatically after a successful run)
+bcp_cache/
+
+# Calibre / LibreOffice lock files
+.~lock.*
+
+# Books generated into the repo root or a package folder.
+# (Published books live under generated/ and stay tracked.)
+/*.epub
+/bcp_daily_office_*/
