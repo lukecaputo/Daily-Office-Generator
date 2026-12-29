@@ -53,12 +53,12 @@ Content is retrieved from venite.app. All credit for this original source goes t
     "--date" : Generates a specific date (YYYY-MM-DD). Unable to be combined with the year or month argument.
     "--season" : Generates the entire liturgical season (advent, christmas or xmas, epiphany, lent, holyweek or holy-week, easter or eastertide, ordinary-time or ordinarytime or pentecost).
     "--liturgical-year" : Generates the liturgical year ending in the given year, from the First Sunday of Advent through the day before the next First Sunday of Advent. For example, 2027 runs from 2026-11-29 to 2027-11-27.
-    "--package" : Providing the argument "full" will generate a full year, 12 months, 365 days, each season, and the liturgical year as a total package for the given year.
+    "--package" : Generates a total package for the given year: the full year, 12 months, 365 days, each season, and the liturgical year. Takes "full" (both the standard and compact editions, from one download), "standard" or "compact". The standard set goes to bcp_daily_office_{year}/ and the compact set to bcp_daily_office_{year}_compact/. Do not combine it with "--compact".
 
-  Options that work with any of the above:
+  Options that work with any of the above ("--compact" excepts "--package"):
 
     "--offices" : Which offices to include, comma-separated: morning, noonday, evening, compline, or all (the default). For example, "--offices morning,evening" leaves out Noonday Prayer and Compline, which makes the book about half the size. Output filenames get a suffix such as "_morning_evening".
-    "--compact" : Builds the compact edition for small e-ink readers such as the Xteink X4. Verse and half-verse lines (the indented second line of each psalm and canticle verse) are joined into one flowing line, and prayers set with hard line breaks (Confession, Creed, General Thanksgiving, Lord's Prayer) break only where a sentence ends, so the device decides the wrapping. The table of contents is one flat list ("Sun Dec 20 · Morning Prayer") instead of nested levels, since the device is navigated by buttons only. The stylesheet is reduced to basics (no indents, borders, small-caps or fixed fonts), and the cover is shrunk to a grayscale JPEG of at most 480x800 (needs Pillow). The words are identical to the normal edition. Output filenames get a "_compact" suffix.
+    "--compact" : Builds the compact edition for small e-ink readers such as the Xteink X4. Verse and half-verse lines (the indented second line of each psalm and canticle verse) are joined into one flowing line, and prayers set with hard line breaks (Confession, Creed, General Thanksgiving, Lord's Prayer) break only where a sentence ends, so the device decides the wrapping. The table of contents is one flat list ("Sun Dec 20 · Morning Prayer") instead of nested levels, since the device is navigated by buttons only. The stylesheet is reduced to basics (no indents, borders, small-caps or fixed fonts), and the cover is shrunk to a grayscale JPEG of at most 480x800 (needs Pillow). The words of the offices are identical to the normal edition. Each office is headed by its name and date, without the liturgical day, season or colour line. Output filenames get a "_compact" suffix.
     "--keep-cache" : Keep the downloaded pages in bcp_cache/ after a successful run. They are deleted by default.
     "--validate" : Run epubcheck on each EPUB written (if it is installed).
     "--debug-html" : Save the raw page when the liturgy cannot be found.
@@ -70,14 +70,15 @@ Content is retrieved from venite.app. All credit for this original source goes t
     python generate_bcp_ebook.py --liturgical-year
     python generate_bcp_ebook.py --month 3 --offices morning,evening --compact
     python generate_bcp_ebook.py --year 2027 --package full --offices morning,evening
+    python generate_bcp_ebook.py --package compact
 
 
 ## Resuming
-  Downloaded pages are saved to bcp_cache/ as the script goes. If it is interrupted (Ctrl-C, a lost connection, a crash), run the same command again and it picks up where it stopped; the script says how many pages it already has. The cache is deleted after a successful run unless you pass "--keep-cache".
+  Downloaded pages are saved to bcp_cache/ as the script goes. If it is interrupted (Ctrl-C, a lost connection, a crash), run the same command again and it picks up where it stopped; the script says how many pages it already has. A failed download is tried three times. If any page is still missing, the books are built with those offices blank, the script lists them, and the cache is kept so that running the same command again fetches only what is missing. After a complete run the cache is deleted unless you pass "--keep-cache".
 
 
 ## Covers
-  Put `cover.jpg` (or .jpeg / .png) next to the script. Optionally add seasonal covers named `cover_advent.jpg`, `cover_christmas.jpg`, `cover_epiphany.jpg`, `cover_lent.jpg`, `cover_holy-week.jpg`, `cover_easter.jpg` and `cover_pentecost.jpg`. A book whose days all fall in one season (a single day, or a season) uses that season's cover when it exists. Every other book uses `cover.jpg`.
+  Put `cover.jpg` (or .jpeg / .png) next to the script. The compact edition uses `cover_compact.jpg` (or .jpeg / .png) instead when it exists. Optionally add seasonal covers named `cover_advent.jpg`, `cover_christmas.jpg`, `cover_epiphany.jpg`, `cover_lent.jpg`, `cover_holy-week.jpg`, `cover_easter.jpg` and `cover_pentecost.jpg`. A book whose days all fall in one season (a single day, or a season) uses that season's cover when it exists. Every other book uses `cover.jpg`.
 
 
 ## Output
@@ -101,7 +102,9 @@ Content is retrieved from venite.app. All credit for this original source goes t
 
 
 ## Kindle
-Use Calibre to convert from EPUB to AZW3. I'm including these in the generated files alongside the EPUB files. 
+A ready-made Kindle copy of the 2027 liturgical year (29 November 2026 to 27 November 2027) is included in this repository: `bcp_daily_office_2027_liturgical_year.mobi`. Copy it to your Kindle's `documents` folder over USB (Amazon's "Send to Kindle" no longer accepts MOBI files).
+
+To make your own from any other EPUB, convert it with Calibre to MOBI or AZW3.
 
 On Kindle Paperwhite 11, the following settings look the best:
 

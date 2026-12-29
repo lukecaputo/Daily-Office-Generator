@@ -161,6 +161,38 @@ class CompactEditionTests(unittest.TestCase):
         self.assertIn("He ascended into heaven, and is seated at the right hand of the Father.", lines)
         self.assertIn("And forgive us our trespasses, as we forgive those who trespass against us.", lines)
 
+    def test_no_line_breaks_remain_so_every_line_indents_alike(self):
+        for slug, name in (("morning-prayer", "Morning Prayer"),
+                           ("evening-prayer", "Evening Prayer"),
+                           ("noonday-prayer", "Noonday Prayer"),
+                           ("compline", "Compline")):
+            self.assertNotIn("<br", _compact(slug, name), name)
+        lines = _lines(_compact("morning-prayer", "Morning Prayer"))
+        self.assertIn("We are truly sorry and we humbly repent.", lines)
+
+    def test_citations_follow_the_text_on_the_same_line(self):
+        morning = _lines(_compact("morning-prayer", "Morning Prayer"))
+        self.assertTrue(any(l.endswith("Holy One. Baruch 5:5") for l in morning), morning[:3])
+        self.assertTrue(any(l.endswith("for ever and ever. Amen. Ephesians 3:20,21") for l in morning))
+        evening = _lines(_compact("evening-prayer", "Evening Prayer"))
+        self.assertTrue(any(l.endswith("I shall not fall. Psalm 16:7,8") for l in evening))
+        self.assertNotIn("Baruch 5:5", morning)
+
+    def test_compact_office_page_has_date_in_heading_only(self):
+        d = date(2026, 12, 20)
+        for first in (True, False):
+            x = g._make_office_xhtml(d, g.liturgical_day(d), "Morning Prayer", "", first, compact=True)
+            self.assertNotIn("Advent", x)
+            self.assertIn('<h3 class="office-heading" id="top">Morning Prayer<br/>'
+                          'Sunday, December 20</h3>', x)
+
+    def test_compact_headings_use_graded_levels(self):
+        soup = BeautifulSoup(_compact("morning-prayer", "Morning Prayer"), "lxml")
+        self.assertFalse(soup.find_all(["h1", "h2", "h3"]))
+        lessons = soup.find("h4", string="The Lessons")
+        self.assertIsNotNone(lessons)
+        self.assertEqual(soup.find(string="The First Lesson").parent.name, "h5")
+
     def test_same_words_as_the_normal_edition(self):
         for slug, name in (("morning-prayer", "Morning Prayer"),
                            ("evening-prayer", "Evening Prayer"),
@@ -178,6 +210,22 @@ class CompactEditionTests(unittest.TestCase):
             self.assertNotIn(bad, g.COMPACT_CSS)
         self.assertEqual(g._make_css_item(True).content, g.COMPACT_CSS.encode())
         self.assertEqual(g._make_css_item(False).content, g.EPUB_CSS.encode())
+
+    def test_compact_prefers_its_own_cover(self):
+        import tempfile
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, shade in (("cover.jpg", 200), ("cover_compact.jpeg", 30)):
+                Image.new("RGB", (100, 150), (shade,) * 3).save(Path(tmp) / name)
+            old, g._SCRIPT_DIR = g._SCRIPT_DIR, Path(tmp)
+            g._read_cover.cache_clear()
+            try:
+                entry = g.build_day_entry(DAY, g.OFFICES, {}, g._make_css_item(True), True)
+                self.assertEqual(g._cover_for([entry], True)[2], "cover_compact.jpeg")
+                self.assertEqual(g._cover_for([entry], False)[2], "cover.jpg")
+            finally:
+                g._SCRIPT_DIR = old
+                g._read_cover.cache_clear()
 
     def test_compact_cover_is_small_grayscale_baseline_jpeg(self):
         try:
@@ -376,6 +424,15 @@ class EpubStructureTests(unittest.TestCase):
             self.assertRegex(nav, rf"<span>{label}</span>|>{label}</a>")
         self.assertIn("Advent 1 · Nov 29–Dec 5", nav)
         self.assertIn("seasons.xhtml", " ".join(z.namelist()))
+
+    def test_page_ids_stay_unique_when_chapters_are_reused(self):
+        entries = [g.build_day_entry(d, g.OFFICES, {}, self.css)
+                   for d in (date(2026, 12, 31), date(2027, 1, 1))]
+        self._book(entries[1:], g.OFFICES)     # e.g. the calendar-year book
+        z = self._book(entries, g.OFFICES)     # then the liturgical-year book
+        opf = etree.fromstring(z.read("EPUB/content.opf"))
+        ids = opf.xpath("//*[local-name()='item']/@id")
+        self.assertEqual(len(ids), len(set(ids)))
 
     def test_seasonal_cover_selection(self):
         old_dir = g._SCRIPT_DIR

@@ -10,6 +10,6 @@ bcp_cache/
 .~lock.*
 
 # Books generated into the repo root or a package folder.
-# (Published books live under generated/ and stay tracked.)
+# (EPUBs are published on GitHub Releases; the Kindle .mobi is committed.)
 /*.epub
 /bcp_daily_office_*/

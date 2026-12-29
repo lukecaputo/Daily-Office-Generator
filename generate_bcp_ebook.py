@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import hashlib
 import html
 import json
 import os
@@ -163,6 +164,15 @@ MAX_CONCURRENT_OFFICES = 4
 # Extra pause (s) between each day when pages are being freshly fetched.
 POLITE_DELAY = 1.5
 
+# A page is ready once it shows the liturgy, no reading is still loading, and
+# nothing has changed for this long.
+SETTLE_SECONDS      = 3.0
+LOADING_PLACEHOLDER = ">Loading...<"   # shown where a reading has not arrived
+
+# A failed download is tried this many times in all, waiting longer each time.
+FETCH_ATTEMPTS    = 3
+FETCH_RETRY_DELAY = 5   # seconds before the second try; doubles after that
+
 
 # ===========================================================================
 # Helpers
@@ -214,38 +224,46 @@ async def configure_localstorage(context: BrowserContext) -> None:
         await page.close()
 
 
-async def fetch_office_html(
-    context: BrowserContext,
-    d: date,
-    office_slug: str,
-    office_name: str,
-) -> Optional[str]:
+async def _wait_until_ready(page) -> None:
     """
-    Return the fully-rendered HTML for one office on one day.
-    Uses an on-disk cache; re-fetches only if not cached.
+    Wait until the liturgy is on the page, no reading still says "Loading..."
+    and the content has settled.  Raises if that does not happen in time.
     """
+    await page.wait_for_selector("ldf-liturgy ldf-heading", timeout=CONTENT_LOAD_TIMEOUT)
+
+    loop     = asyncio.get_running_loop()
+    deadline = loop.time() + CONTENT_LOAD_TIMEOUT / 1000
+    previous, unchanged_since = None, loop.time()
+    while loop.time() < deadline:
+        html = await page.content()
+        if html != previous:
+            previous, unchanged_since = html, loop.time()
+        elif (loop.time() - unchanged_since >= SETTLE_SECONDS
+              and LOADING_PLACEHOLDER not in html):
+            return
+        await page.wait_for_timeout(500)
+    raise RuntimeError("the page did not finish loading")
+
+
+def is_cached(d: date, office_slug: str) -> bool:
+    """True if a complete copy of the page is saved."""
     cp = cache_path(d, office_slug)
-    if cp.exists():
-        return cp.read_text(encoding="utf-8")
+    return cp.exists() and LOADING_PLACEHOLDER not in cp.read_text(encoding="utf-8")
 
-    url  = build_url(d, office_slug)
+
+async def _download_office_html(context: BrowserContext, url: str) -> str:
+    """
+    Load one office page and return its rendered HTML.  Raises if the page
+    cannot be loaded or never shows the liturgy, so that a half-loaded page is
+    never cached.
+    """
     page = await context.new_page()
-    html: Optional[str] = None
-
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=CONTENT_LOAD_TIMEOUT)
 
-        # Wait for the compiled liturgy to appear in the DOM.
-        # venite.app renders an Angular app; after navigation the content
-        # may still be compiling asynchronously.
-        try:
-            await page.wait_for_selector(
-                "section.liturgy, .liturgy, article.doc",
-                timeout=CONTENT_LOAD_TIMEOUT,
-            )
-        except Exception:
-            # Fall back to a timed wait if the selector never appears.
-            await page.wait_for_timeout(8_000)
+        # venite.app renders an Angular app: the liturgy appears first and the
+        # readings are filled in afterwards.
+        await _wait_until_ready(page)
 
         # Inject LDF document data as HTML data-attributes so the Python
         # processing pipeline can access psalm numbers, section labels, etc.
@@ -281,17 +299,38 @@ async def fetch_office_html(
         except Exception:
             pass  # JS injection is best-effort; pipeline has text-pattern fallback
 
-        html = await page.content()
-
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cp.write_text(html, encoding="utf-8")
-
-    except Exception as exc:
-        print(f"\n  ✗ {office_name} {day_ordinal(d)}: {exc}")
+        return await page.content()
     finally:
         await page.close()
 
-    return html
+
+async def fetch_office_html(
+    context: BrowserContext,
+    d: date,
+    office_slug: str,
+    office_name: str,
+) -> Optional[str]:
+    """
+    Return the fully-rendered HTML for one office on one day, or None if every
+    attempt failed.  Uses an on-disk cache; re-fetches only if not cached.
+    """
+    cp = cache_path(d, office_slug)
+    if is_cached(d, office_slug):
+        return cp.read_text(encoding="utf-8")
+
+    url = build_url(d, office_slug)
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        try:
+            html = await _download_office_html(context, url)
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cp.write_text(html, encoding="utf-8")
+            return html
+        except Exception as exc:
+            if attempt == FETCH_ATTEMPTS:
+                print(f"\n  ✗ {office_name} {day_ordinal(d)}: {exc}")
+            else:
+                await asyncio.sleep(FETCH_RETRY_DELAY * 2 ** (attempt - 1))
+    return None
 
 
 # ===========================================================================
@@ -1890,6 +1929,15 @@ def _compact_reflow(soup: BeautifulSoup) -> None:
                 para.append(child.extract())
         text_div.replace_with(para)
 
+    # A short reading's citation ("... Baruch 5:5", "... Amen. Ephesians
+    # 3:20,21") follows the text on the same line, not on a line of its own.
+    for span in soup.find_all("span", class_="inline-citation"):
+        prev = span.previous_element
+        while isinstance(prev, NavigableString) and not prev.strip():
+            prev = prev.previous_element
+        if getattr(prev, "name", None) == "br":
+            prev.replace_with(" ")
+
     # Hard line breaks inside prayers
     for br in list(soup.find_all("br")):
         prev = br.find_previous(string=True)
@@ -1899,6 +1947,36 @@ def _compact_reflow(soup: BeautifulSoup) -> None:
             continue
         if not _ends_sentence(str(prev)):
             br.replace_with(" ")
+
+    # The device indents only the first line of a paragraph, so a prayer with
+    # line breaks looks ragged.  Turn each remaining break into a paragraph
+    # break so every line is treated alike (as psalm verses already are).
+    for par in list(soup.find_all("p")):
+        if par.find("br") is None:
+            continue
+        for wrap in par.find_all(True):
+            if wrap.name != "br" and wrap.find("br") is not None:
+                wrap.unwrap()             # wrapper around a break: lift it
+        if par.find("br", recursive=False) is None:
+            continue
+        pieces, cur = [], []
+        for child in list(par.contents):
+            if getattr(child, "name", None) == "br":
+                pieces.append(cur)
+                cur = []
+            else:
+                cur.append(child.extract())
+        pieces.append(cur)
+        anchor = par
+        for piece in pieces:
+            if not "".join(getattr(n, "get_text", lambda: str(n))() for n in piece).strip():
+                continue
+            new_p = soup.new_tag("p", attrs=dict(par.attrs))
+            for n in piece:
+                new_p.append(n)
+            anchor.insert_after(new_p)
+            anchor = new_p
+        par.decompose()
 
     # The Lord's Prayer: one <p> per short line -> join until a sentence ends
     for art in soup.find_all("article"):
@@ -1915,6 +1993,11 @@ def _compact_reflow(soup: BeautifulSoup) -> None:
                     para.decompose()
                 else:
                     keep = para
+    # The device sizes headings by level and ignores the book's CSS, so use
+    # real levels: section headings h4, items (psalm, lesson, collect) h5.
+    for h in soup.find_all("h3"):
+        h.name = "h4" if "section-heading" in h.get("class", []) else "h5"
+
     if hasattr(soup, "smooth"):
         soup.smooth()
 
@@ -2309,20 +2392,14 @@ p.error { color: #800; }
 COMPACT_CSS = """\
 @charset "UTF-8";
 
-h1, h2, p.day-subtitle, p.day-meta, p.office-date,
-div.title-page, h1.page-title { text-align: center; }
+h1, h2, h3, h4, h5, div.title-page, h1.page-title { text-align: center; }
+p.title-meta { text-align: center; font-size: 0.85em; }
 
-h1.day-header   { font-size: 1.3em; margin: 0.5em 0 0.2em; }
-h2.office-heading { font-size: 1.2em; margin: 0.6em 0 0.4em; }
-p.day-subtitle  { font-style: italic; margin: 0.1em 0; }
-p.day-meta, p.office-date, p.title-meta { font-size: 0.85em; margin: 0.1em 0 0.8em; }
+h3.office-heading { font-size: 1.1em; margin: 0.5em 0 0.3em; }
+h4 { font-size: 1em;    font-weight: bold; margin: 1em 0 0.3em; }
+h5 { font-size: 0.95em; font-weight: bold; font-style: italic; margin: 0.9em 0 0.3em; }
 
-h3 { font-size: 1em; font-weight: bold; margin: 1.2em 0 0.3em; }
-h3.psalm-heading, h3.canticle-heading, h3.lesson-heading,
-h3.collect-heading, h3.subsection-heading { font-style: italic; }
-h3.subsection-heading { font-weight: normal; }
-
-p { margin: 0.35em 0; text-indent: 0; }
+p { margin: 0.35em 0; text-indent: 0; text-align: left; }
 p.psalm-verse { margin: 0.4em 0; }
 p.citation-ref, span.inline-citation { font-style: italic; }
 p.preces-response, p.preces-response-inline, span.response { font-weight: bold; }
@@ -2362,6 +2439,7 @@ def _office_filename(d: date, slug: str) -> str:
 
 def _make_office_xhtml(
     d: date, info: LitDay, name: str, content: str, first_of_day: bool,
+    compact: bool = False,
 ) -> str:
     """
     Build the XHTML for one office on one day.
@@ -2374,7 +2452,14 @@ def _make_office_xhtml(
     if not content:
         content = '<p class="error"><em>Content unavailable</em></p>\n'
 
-    if first_of_day:
+    if compact:
+        # The date is part of the heading, so it can't be read as part of the
+        # prayer.  No liturgical-day or colour lines.
+        head = (
+            f'<h3 class="office-heading" id="top">{name}<br/>'
+            f"{d.strftime('%A, %B')} {d.day}</h3>\n"
+        )
+    elif first_of_day:
         head = (
             f'<h1 class="day-header" id="top">{title}</h1>\n'
             f'<p class="day-subtitle">{html.escape(info.name)}</p>\n'
@@ -2409,6 +2494,7 @@ def build_day_entry(
     offices: List[Tuple[str, str]],
     office_content: Dict[str, str],
     css_item: "epub.EpubItem",
+    compact: bool = False,
 ) -> DayEntry:
     """Turn the processed HTML of one day's offices into EPUB chapters."""
     info   = liturgical_day(d)
@@ -2416,8 +2502,12 @@ def build_day_entry(
     for i, (slug, name) in enumerate(offices):
         xhtml = _make_office_xhtml(
             d, info, name, office_content.get(slug, ""), first_of_day=(i == 0),
+            compact=compact,
         )
+        # A fixed ID per page: chapters are shared between books, and IDs
+        # numbered by EbookLib would repeat within the liturgical-year book.
         ch = epub.EpubHtml(
+            uid=_office_filename(d, slug).removesuffix(".xhtml"),
             title=f"{name}, {day_ordinal(d)}",
             file_name=_office_filename(d, slug),
             lang="en",
@@ -2476,8 +2566,21 @@ def _compact_cover(
     return buf.getvalue(), "image/jpeg", cover[2]
 
 
-def _cover_for(entries: List[DayEntry]) -> Optional[Tuple[bytes, str, str]]:
-    """Seasonal cover when every day is in one season, else the generic one."""
+def _cover_for(
+    entries: List[DayEntry], compact: bool = False,
+) -> Optional[Tuple[bytes, str, str]]:
+    """
+    The cover for a book.  The compact edition prefers a dedicated
+    cover_compact.{jpg,jpeg,png}, drawn for a small grayscale screen.
+    Otherwise: a seasonal cover when every day is in one season, else the
+    generic one.
+    """
+    if compact:
+        for ext in ("jpg", "jpeg", "png"):
+            p = _SCRIPT_DIR / f"cover_compact.{ext}"
+            if p.exists():
+                mime = "image/png" if ext == "png" else "image/jpeg"
+                return p.read_bytes(), mime, p.name
     seasons = {e.info.season for e in entries}
     return _read_cover(next(iter(seasons)) if len(seasons) == 1 else None)
 
@@ -2683,7 +2786,15 @@ def build_epub(
     office_names = [n for _, n in offices]
 
     book = epub.EpubBook()
-    book.set_identifier(f"bcp-daily-office-{identifier_suffix}")
+    # Fold a hash of the content into the ID: e-readers cache layout and
+    # reading position by book identity, so a regenerated book with changed
+    # content must not look like the old one.  Identical rebuilds stay stable.
+    digest = hashlib.sha1()
+    for entry in entries:
+        for oc in entry.offices:
+            digest.update(oc.chapter.content)
+    digest.update(getattr(css_item, "content", b"") or b"")
+    book.set_identifier(f"bcp-daily-office-{identifier_suffix}-{digest.hexdigest()[:8]}")
     book.set_title(full_title)
     book.set_language("en")
     book.add_author("The Episcopal Church")
@@ -2794,9 +2905,7 @@ async def _collect_entries(
         print("Done.\n")
 
         for i, d in enumerate(days):
-            already_cached = all(
-                cache_path(d, slug).exists() for slug, _ in offices
-            )
+            already_cached = all(is_cached(d, slug) for slug, _ in offices)
             print(f"[{i + 1:3d}/{len(days)}] {day_ordinal(d)}  ", end="", flush=True)
 
             results = await asyncio.gather(
@@ -2816,7 +2925,7 @@ async def _collect_entries(
                 else:
                     office_content[slug] = ""
 
-            entries.append(build_day_entry(d, offices, office_content, css_item))
+            entries.append(build_day_entry(d, offices, office_content, css_item, compact))
             print("✓")
 
             # Polite delay only when actually fetching (not from cache)
@@ -2840,7 +2949,7 @@ def _make_css_item(compact: bool = False) -> "epub.EpubItem":
 def _report_cache(days: List[date], offices: List[Tuple[str, str]]) -> None:
     """Print how much is already downloaded, and what is left to fetch."""
     total  = len(days) * len(offices)
-    cached = sum(1 for d in days for slug, _ in offices if cache_path(d, slug).exists())
+    cached = sum(1 for d in days for slug, _ in offices if is_cached(d, slug))
     to_fetch = total - cached
     print(f"Cached:   {cached}/{total} pages")
     if cached and to_fetch:
@@ -2848,7 +2957,7 @@ def _report_cache(days: List[date], offices: List[Tuple[str, str]]) -> None:
     if to_fetch > 0:
         print(
             f"Fetching: {to_fetch} pages  "
-            f"(~{to_fetch * 15 // 60} min estimated, may vary)"
+            f"(~{to_fetch * 2 // 60} min estimated, may vary)"
         )
     print()
 
@@ -2868,6 +2977,35 @@ def _cleanup_cache(days: List[date], offices: List[Tuple[str, str]]) -> None:
             CACHE_DIR.rmdir()
         except OSError:
             pass  # not empty (files from other runs remain)
+
+
+def _finish_cache(
+    days: List[date], offices: List[Tuple[str, str]], keep_cache: bool
+) -> List[str]:
+    """
+    Delete the cache after a complete run.  If any page is missing, keep it and
+    list the gaps.  Returns the missing pages.
+    """
+    missing = [
+        f"{d.isoformat()} {name}"
+        for d in days for slug, name in offices
+        if not is_cached(d, slug)
+    ]
+    if missing:
+        print(f"\nWARNING: {len(missing)} page(s) could not be downloaded. "
+              "Those offices are blank in the books.")
+        for item in missing[:20]:
+            print(f"  {item}")
+        if len(missing) > 20:
+            print(f"  …and {len(missing) - 20} more")
+        print(f"Cache: kept in {CACHE_DIR}. Run the same command again to fetch "
+              "the missing pages and rebuild.")
+    elif keep_cache:
+        print(f"\nCache: kept in {CACHE_DIR} (--keep-cache)")
+    else:
+        print()
+        _cleanup_cache(days, offices)
+    return missing
 
 
 def _validate_epub(path: Path) -> None:
@@ -2934,7 +3072,7 @@ async def run(
     css_item = _make_css_item(compact)
     entries  = await _collect_entries(days, offices, css_item, debug, compact)
 
-    cover = _cover_for(entries)
+    cover = _cover_for(entries, compact)
     if cover:
         print(f"\nCover:    {cover[2]}")
 
@@ -2950,12 +3088,9 @@ async def run(
     if validate:
         _validate_epub(Path(output_file))
 
-    if keep_cache:
-        print(f"Cache: kept in {CACHE_DIR} (--keep-cache)")
-    else:
-        _cleanup_cache(days, offices)
+    missing = _finish_cache(days, offices, keep_cache)
 
-    print("\nDone!")
+    print("\nFinished with missing pages (see above)." if missing else "\nDone!")
 
 
 # ---------------------------------------------------------------------------
@@ -3329,58 +3464,21 @@ _CANONICAL_SEASONS: tuple = (
 )
 
 
-async def run_package(
+async def _write_package_edition(
     year: int,
+    days: List[date],
+    lit_days: List[date],
+    offices: List[Tuple[str, str]],
+    compact: bool,
     debug: bool,
-    offices: Optional[List[Tuple[str, str]]] = None,
-    keep_cache: bool = False,
-    validate: bool = False,
-    compact: bool = False,
-) -> None:
-    """
-    Fetch all days for *year* in one browser session, then assemble the
-    complete EPUB package:
-      •  1 full-year EPUB
-      • 12 monthly EPUBs
-      •  1 EPUB per day (365 or 366 files in a daily/ subfolder)
-      •  1 EPUB per liturgical season (days filtered to the target year)
-      •  1 liturgical-year EPUB (Advent Sunday of year-1 through the day
-         before Advent Sunday of year)
-
-    All output goes into  bcp_daily_office_{year}/  with a  daily/
-    subfolder for the per-day files.  With a reduced set of offices the
-    folder and file names carry a suffix such as  _morning_evening; the
-    compact edition adds  _compact.
-    """
-    offices   = offices or list(OFFICES)
+    validate: bool,
+) -> int:
+    """Assemble one edition of the package; return the number of EPUBs."""
     suffix    = _offices_suffix(offices) + ("_compact" if compact else "")
-    cal_days  = _days_for_year(year)
-    lit_days  = _days_for_liturgical_year(year)
-    days      = sorted(set(cal_days) | set(lit_days))
-    out_dir   = Path(f"bcp_daily_office_{year}{suffix}")
+    out_dir   = _package_dir(year, offices, compact)
     daily_dir = out_dir / "daily"
     out_dir.mkdir(exist_ok=True)
     daily_dir.mkdir(exist_ok=True)
-
-    total_pages = len(days) * len(offices)
-    cover_found = _read_cover(None)
-
-    print(f"\nBCP Daily Office eBook Generator — Full Package")
-    print(f"══════════════════════════════════════════════════")
-    print(f"Year:     {year}")
-    print(f"Days:     {len(days)}  "
-          f"({len(cal_days)} calendar + liturgical year {lit_days[0]} to {lit_days[-1]})")
-    print(f"Offices:  {len(offices)} per day  ({', '.join(n for _, n in offices)})")
-    if compact:
-        print("Edition:  compact (Xteink X4 and similar small e-ink readers)")
-    print(f"Pages:    {total_pages} total")
-    print(f"Cover:    {cover_found[2] if cover_found else '(none — place cover.jpg next to script)'}")
-    print(f"Cache:    {CACHE_DIR.resolve()}")
-    print(f"Output:   {out_dir.resolve()}/")
-    print()
-
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    _report_cache(days, offices)
 
     css_item    = _make_css_item(compact)
     all_entries = await _collect_entries(days, offices, css_item, debug, compact)
@@ -3405,7 +3503,7 @@ async def run_package(
             return
         book = build_epub(
             label, id_suffix + suffix.replace("_", "-"), subset, css_item,
-            _cover_for(subset), offices, toc_mode, compact,
+            _cover_for(subset, compact), offices, toc_mode, compact,
         )
         epub.write_epub(str(path), book)
         written += 1
@@ -3465,14 +3563,86 @@ async def run_package(
            out_dir / f"bcp_daily_office_{year}_liturgical_year{suffix}.epub",
            toc_mode="liturgical")
 
-    # ── Cache cleanup ─────────────────────────────────────────────────────
-    if keep_cache:
-        print(f"\nCache: kept in {CACHE_DIR} (--keep-cache)")
-    else:
-        print()
-        _cleanup_cache(days, offices)
+    return written
 
-    print(f"\nDone!  {written} EPUBs written to {out_dir.resolve()}/")
+
+# --package choices -> the editions built, as "compact?" flags
+PACKAGE_EDITIONS: Dict[str, Tuple[bool, ...]] = {
+    "full":     (False, True),
+    "standard": (False,),
+    "compact":  (True,),
+}
+
+
+def _package_dir(year: int, offices: List[Tuple[str, str]], compact: bool) -> Path:
+    suffix = _offices_suffix(offices) + ("_compact" if compact else "")
+    return Path(f"bcp_daily_office_{year}{suffix}")
+
+
+async def run_package(
+    year: int,
+    debug: bool,
+    offices: Optional[List[Tuple[str, str]]] = None,
+    keep_cache: bool = False,
+    validate: bool = False,
+    package: str = "full",
+) -> None:
+    """
+    Fetch all days for *year* once, then assemble the EPUB package:
+      •  1 full-year EPUB
+      • 12 monthly EPUBs
+      •  1 EPUB per day (365 or 366 files in a daily/ subfolder)
+      •  1 EPUB per liturgical season (days filtered to the target year)
+      •  1 liturgical-year EPUB (Advent Sunday of year-1 through the day
+         before Advent Sunday of year)
+
+    *package* is "standard", "compact" or "full" (both).  The standard set
+    goes into  bcp_daily_office_{year}/  and the compact set into
+    bcp_daily_office_{year}_compact/,  each with a  daily/  subfolder.  With
+    a reduced set of offices the names carry a suffix such as
+    _morning_evening.
+    """
+    offices   = offices or list(OFFICES)
+    editions  = PACKAGE_EDITIONS[package]
+    cal_days  = _days_for_year(year)
+    lit_days  = _days_for_liturgical_year(year)
+    days      = sorted(set(cal_days) | set(lit_days))
+
+    total_pages = len(days) * len(offices)
+    cover_found = _read_cover(None)
+
+    print(f"\nBCP Daily Office eBook Generator — Package ({package})")
+    print(f"══════════════════════════════════════════════════")
+    print(f"Year:     {year}")
+    print(f"Days:     {len(days)}  "
+          f"({len(cal_days)} calendar + liturgical year {lit_days[0]} to {lit_days[-1]})")
+    print(f"Offices:  {len(offices)} per day  ({', '.join(n for _, n in offices)})")
+    print(f"Editions: {', '.join('compact' if c else 'standard' for c in editions)}")
+    print(f"Pages:    {total_pages} total")
+    print(f"Cover:    {cover_found[2] if cover_found else '(none — place cover.jpg next to script)'}")
+    print(f"Cache:    {CACHE_DIR.resolve()}")
+    for compact in editions:
+        print(f"Output:   {_package_dir(year, offices, compact).resolve()}/")
+    print()
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _report_cache(days, offices)
+
+    written = 0
+    for compact in editions:
+        if len(editions) > 1:
+            # The second edition is built from the pages cached by the first.
+            print(f"\n══ {'Compact' if compact else 'Standard'} edition ══")
+        written += await _write_package_edition(
+            year, days, lit_days, offices, compact, debug, validate,
+        )
+
+    # ── Cache cleanup ─────────────────────────────────────────────────────
+    missing = _finish_cache(days, offices, keep_cache)
+
+    dirs = ", ".join(f"{_package_dir(year, offices, c)}/" for c in editions)
+    status = "Finished with missing pages (see above)." if missing else "Done!"
+    print(f"\n{status}  {written} EPUBs written to {dirs}")
 
 
 def main() -> None:
@@ -3488,7 +3658,8 @@ def main() -> None:
             "  %(prog)s --liturgical-year        # Advent 2026 - Nov 2027\n"
             "  %(prog)s --season lent            # Lent 2027\n"
             "  %(prog)s --year 2027 --season advent\n"
-            "  %(prog)s --year 2027 --package full  # complete package\n"
+            "  %(prog)s --year 2027 --package full  # both editions, complete\n"
+            "  %(prog)s --package compact           # compact package only\n"
             "  %(prog)s --month 3 --offices morning,evening   # two offices only\n"
             "  %(prog)s --date 2027-03-15 --compact            # small e-ink readers\n"
             "\n"
@@ -3542,13 +3713,14 @@ def main() -> None:
     )
     scope.add_argument(
         "--package",
-        choices=["full"],
+        choices=list(PACKAGE_EDITIONS),
         metavar="TYPE",
         help=(
-            "Generate the complete EPUB package for the year (TYPE: full): "
-            "full-year, 12 monthly, all daily, all liturgical season, and "
-            "liturgical-year EPUBs. "
-            "Output goes to bcp_daily_office_{year}/"
+            "Generate the complete EPUB package for the year: full-year, "
+            "12 monthly, all daily, all liturgical season, and "
+            "liturgical-year EPUBs. TYPE is 'standard', 'compact' or 'full' "
+            "(both editions from one download). Output goes to "
+            "bcp_daily_office_{year}/ and bcp_daily_office_{year}_compact/"
         ),
     )
 
@@ -3599,12 +3771,18 @@ def main() -> None:
             or args.liturgical_year or args.package):
         parser.error(
             "nothing to generate: choose one of --year, --month, --date, "
-            "--season, --liturgical-year or --package full"
+            "--season, --liturgical-year or --package"
         )
     if args.year is None:
         args.year = DEFAULT_YEAR
     if not args.offices:
         parser.error("--offices selected no offices")
+
+    if args.package and args.compact:
+        parser.error(
+            "--compact cannot be combined with --package: use '--package "
+            "compact' for the compact set, or '--package full' for both"
+        )
 
     offices = args.offices
     # '' when all four offices; '_compact' is added for the compact edition
@@ -3616,7 +3794,7 @@ def main() -> None:
         _run_or_explain(run_package(
             year=args.year, debug=args.debug_html, offices=offices,
             keep_cache=args.keep_cache, validate=args.validate,
-            compact=args.compact,
+            package=args.package,
         ))
         return
 
