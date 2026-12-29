@@ -101,6 +101,14 @@ Content is retrieved from venite.app. All credit for this original source goes t
   `.venv/bin/python -m unittest discover -s tests -v`
 
 
+## Ready-made Books
+The 2027 liturgical year (29 November 2026 to 27 November 2027) is included in this repository:
+
+  - `bcp_daily_office_2027_liturgical_year.epub`: standard edition
+  - `bcp_daily_office_2027_liturgical_year_compact.epub`: compact edition for small e-ink readers
+  - `bcp_daily_office_2027_liturgical_year.mobi`: standard edition for Kindle
+
+
 ## Kindle
 A ready-made Kindle copy of the 2027 liturgical year (29 November 2026 to 27 November 2027) is included in this repository: `bcp_daily_office_2027_liturgical_year.mobi`. Copy it to your Kindle's `documents` folder over USB (Amazon's "Send to Kindle" no longer accepts MOBI files).
 

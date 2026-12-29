@@ -10,6 +10,7 @@ bcp_cache/
 .~lock.*
 
 # Books generated into the repo root or a package folder.
-# (EPUBs are published on GitHub Releases; the Kindle .mobi is committed.)
+# (The finished liturgical-year books are the exception and are committed.)
 /*.epub
+!/bcp_daily_office_*_liturgical_year*.epub
 /bcp_daily_office_*/
